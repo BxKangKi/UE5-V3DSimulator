@@ -1,0 +1,513 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+
+/**
+ * @file SettingsMenuWidget.h
+ * Role: Defines this source unit's responsibility within V3DSimulator.
+ * Key responsibilities: Implements the behavior exposed by this source unit's public API.
+ * Declares interface, lifetime, and data-ownership contracts; see the matching implementation for behavior.
+ */
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UI/ResponsiveHUDWidget.h"
+#include "Components/Button.h"
+#include "Components/ComboBoxString.h"
+#include "Components/Slider.h"
+#include "UI/SettingsFieldTypes.h"
+#include "SettingsMenuWidget.generated.h"
+
+class UGameSettings;
+class USettingsMenuWidget;
+class UTextBlock;
+class USettingsControlBinding;
+class UVerticalBox;
+class USettingControlWidget;
+class UBooleanSettingWidget;
+class UFloatSettingWidget;
+class UEnumSettingWidget;
+class UScrollBox;
+class USettingsKeyMappingBinding;
+
+UENUM(BlueprintType)
+enum class ESettingsTab : uint8
+{
+    Rendering UMETA(DisplayName="Rendering"),
+    Controls UMETA(DisplayName="Controls")
+};
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FSettingsCloseRequested);
+
+/** Per-action delegate adapter for keybinding buttons in the Controls tab. */
+UCLASS(Transient)
+class V3DSIMULATOR_API USettingsKeyMappingBinding : public UObject
+{
+    GENERATED_BODY()
+
+public:
+    void BindButton(USettingsMenuWidget* InOwner, FName InActionId, UButton* InButton);
+    void Unbind();
+
+    UFUNCTION()
+    void HandleClicked();
+
+    FName GetActionId() const { return ActionId; }
+    UButton* GetButton() const { return Button.Get(); }
+
+private:
+    UPROPERTY(Transient)
+    TObjectPtr<USettingsMenuWidget> OwnerWidget;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UButton> Button;
+
+    FName ActionId = NAME_None;
+};
+
+/**
+ * Per-control delegate adapter. A Blueprint can keep using ordinary Slider/ComboBoxString/Button
+ * widgets; registering the widget creates one adapter that remembers which settings field it owns.
+ */
+UCLASS(Transient)
+class V3DSIMULATOR_API USettingsControlBinding : public UObject
+{
+    GENERATED_BODY()
+
+public:
+    void BindSlider(USettingsMenuWidget* InOwner, ESettingsField InField, USlider* InSlider);
+    void BindDropdown(USettingsMenuWidget* InOwner, ESettingsField InField, UComboBoxString* InDropdown);
+    void BindToggle(USettingsMenuWidget* InOwner, ESettingsField InField, UButton* InButton);
+    void Unbind();
+
+    UFUNCTION()
+    void HandleSliderValueChanged(float Value);
+
+    UFUNCTION()
+    void HandleDropdownSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType);
+
+    UFUNCTION()
+    void HandleToggleClicked();
+
+    ESettingsField GetField() const { return Field; }
+    UObject* GetControlObject() const;
+
+private:
+    UPROPERTY(Transient)
+    TObjectPtr<USettingsMenuWidget> OwnerWidget;
+
+    UPROPERTY(Transient)
+    TObjectPtr<USlider> Slider;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UComboBoxString> Dropdown;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UButton> ToggleButton;
+
+    ESettingsField Field = ESettingsField::BloomIntensity;
+};
+
+UCLASS(Blueprintable)
+class V3DSIMULATOR_API USettingsCycleButton : public UButton
+{
+    GENERATED_BODY()
+
+public:
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void SetupCycleButton(USettingsMenuWidget* InOwner, ESettingsField InField, int32 InDirection = 1);
+
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void RefreshDisplayedText();
+
+    UFUNCTION()
+    void HandleClicked();
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Settings")
+    ESettingsField Field = ESettingsField::BloomIntensity;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Settings")
+    int32 Direction = 1;
+
+private:
+    UPROPERTY()
+    TObjectPtr<USettingsMenuWidget> OwnerWidget;
+};
+
+/**
+ * Blueprint-editable settings menu backed by UGameSettings.
+ *
+ * The native layout is visible in WBP children and its appearance is editable in class defaults.
+ * Custom WBP layouts remain available by disabling bUseNativeLayout and assigning control setters.
+ */
+UCLASS(Blueprintable, BlueprintType)
+class V3DSIMULATOR_API USettingsMenuWidget : public UResponsiveHUDWidget
+{
+    GENERATED_BODY()
+
+public:
+    USettingsMenuWidget(const FObjectInitializer& ObjectInitializer);
+    virtual void NativeConstruct() override;
+    virtual void NativeDestruct() override;
+    virtual FReply NativeOnKeyDown(const FGeometry& InGeometry, const FKeyEvent& InKeyEvent) override;
+    virtual void ReleaseSlateResources(bool bReleaseChildren) override;
+
+    /** Shared close contract used by both MainGameMode and the gameplay pause menu. */
+    UPROPERTY(BlueprintAssignable, Category="Settings")
+    FSettingsCloseRequested OnCloseRequested;
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void SetTitleText(UTextBlock* InTitleText);
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void SetApplyButton(UButton* InButton);
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void SetConfirmButton(UButton* InButton);
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void SetBackButton(UButton* InButton);
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void SetCancelButton(UButton* InButton);
+
+    /** Custom-layout VerticalBox host for code-only setting rows; authored children are retained. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Generated Widgets")
+    void SetSettingsListBox(UVerticalBox* InVerticalBox);
+
+    /** Rebuilds generated native rows using the current field metadata and menu palette. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Generated Widgets")
+    void RebuildGeneratedSettingWidgets();
+
+    /** Removes generated setting rows from the assigned VerticalBox. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Generated Widgets")
+    void ClearGeneratedSettingWidgets();
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void RegisterSettingValueText(ESettingsField Field, UTextBlock* InTextBlock);
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void RegisterSettingButton(ESettingsField Field, UButton* InButton);
+
+    /** Preferred range binding: ordinary Blueprint Slider, configured and wired automatically. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void RegisterSettingSlider(ESettingsField Field, USlider* InSlider);
+
+    /** Preferred discrete-choice binding: ordinary Blueprint ComboBoxString, populated automatically. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void RegisterSettingDropdown(ESettingsField Field, UComboBoxString* InDropdown);
+
+    /** Preferred boolean binding: ordinary Blueprint Button; each click toggles the pending bool. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void RegisterSettingToggleButton(ESettingsField Field, UButton* InButton);
+
+    /** Removes any Slider/Dropdown/Toggle adapter currently registered for Field. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Widgets")
+    void UnregisterSettingControl(ESettingsField Field);
+
+    /** Returns which Blueprint control should normally represent this field. */
+    UFUNCTION(BlueprintPure, Category="Settings|Controls")
+    ESettingsControlType GetSettingControlType(ESettingsField Field) const;
+
+    /** Returns the actual Slider min/max/step for range settings. */
+    UFUNCTION(BlueprintPure, Category="Settings|Controls")
+    bool GetSettingSliderRange(ESettingsField Field, float& OutMin, float& OutMax, float& OutStep) const;
+
+    /** Returns the current pending bool value for a boolean setting. */
+    UFUNCTION(BlueprintPure, Category="Settings|Controls")
+    bool GetPendingBooleanSettingValue(ESettingsField Field) const;
+
+    /** Returns the current pending numeric value for a slider/range setting. */
+    UFUNCTION(BlueprintPure, Category="Settings|Controls")
+    float GetPendingNumericSettingValue(ESettingsField Field) const;
+
+    /** Direct graph target for a Slider OnValueChanged event. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Controls")
+    void SetSettingFromSliderValue(ESettingsField Field, float Value);
+
+    /** Direct graph target for a ComboBoxString OnSelectionChanged event. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Controls")
+    void SetSettingFromDropdownSelection(ESettingsField Field, const FString& SelectedOption);
+
+    /** Direct graph target for a boolean Button OnClicked event. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Controls")
+    void ToggleSettingFromUI(ESettingsField Field);
+
+    /** Returns the active settings object owned by the GameManager subsystem. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    UGameSettings* GetEditableSettings() const;
+
+    /** Loads the current saved/runtime values into the pending UI copy and refreshes button text. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void InitializeSettingsFromSavedData();
+
+    /** Refreshes all known value labels and setting buttons from the pending UI copy. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void RefreshSettingsValues();
+
+    /** Cycles a setting to its next/previous option in the pending UI copy only. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void CycleSettingValueFromUI(ESettingsField Field, int32 Direction = 1);
+
+    /** Cycles a setting by enum/display name. Useful when a Blueprint stores setting names as text/name data. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void CycleSettingByNameFromUI(FName FieldName, int32 Direction = 1);
+
+    /** Reads the button text, finds the matching setting label, and cycles that pending setting. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Buttons")
+    void CycleSettingByButtonTextFromUI(UButton* SourceButton, int32 Direction = 1);
+
+    /** Applies the pending UI copy to UGameSettings, updates runtime systems, and saves settings.json. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void ApplyAndSaveSettingsFromUI();
+
+    /** Alias for ApplyAndSaveSettingsFromUI(), intended for a Confirm/OK button. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void ConfirmSettingsFromUI();
+
+    /** Reloads current runtime/saved values and discards pending UI edits. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void DiscardPendingSettingsFromUI();
+
+    /** Closes the settings screen without applying pending edits. */
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void CloseSettingsFromUI();
+
+    /** Switches between the Rendering and Controls tabs in the native settings layout. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Tabs")
+    void SelectSettingsTab(ESettingsTab Tab);
+
+    UFUNCTION(BlueprintPure, Category="Settings|Tabs")
+    ESettingsTab GetActiveSettingsTab() const { return ActiveTab; }
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Controls")
+    void BeginListeningForKeyMapping(FName ActionId);
+
+    UFUNCTION(BlueprintCallable, Category="Settings|Controls")
+    void ResetKeyMappingsFromUI();
+
+    /** Returns all setting fields represented by UGameSettings. */
+    UFUNCTION(BlueprintPure, Category="Settings")
+    TArray<ESettingsField> GetSettingFieldList() const;
+
+    /** Returns the user-facing label for a setting field. */
+    UFUNCTION(BlueprintPure, Category="Settings|Text")
+    FText GetSettingLabelText(ESettingsField Field) const;
+
+    /** Returns the current pending value text for a setting field. */
+    UFUNCTION(BlueprintPure, Category="Settings|Text")
+    FText GetPendingSettingValueText(ESettingsField Field) const;
+
+    /** Returns "Label: Value" for a setting button. */
+    UFUNCTION(BlueprintPure, Category="Settings|Text")
+    FText GetSettingButtonText(ESettingsField Field) const;
+
+    /** Returns every option label that the field cycles through. */
+    UFUNCTION(BlueprintPure, Category="Settings|Text")
+    TArray<FText> GetSettingOptionTexts(ESettingsField Field) const;
+
+    /** Reads the first child text block inside a button. */
+    UFUNCTION(BlueprintPure, Category="Settings|Buttons")
+    FText GetButtonTextFromUI(UButton* SourceButton) const;
+
+    /** Updates the first child text block inside a button. */
+    UFUNCTION(BlueprintCallable, Category="Settings|Buttons")
+    bool SetButtonTextFromUI(UButton* SourceButton, const FText& NewText) const;
+
+    /** Tries to map a button label such as "Shadow Quality: High" back to a settings field. */
+    UFUNCTION(BlueprintPure, Category="Settings|Buttons")
+    bool TryGetSettingFieldFromButtonText(const FText& ButtonText, ESettingsField& OutField) const;
+
+    // Direct functions for WBP button bindings. Each function cycles one pending setting forward.
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleBloomIntensityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleBloomThresholdFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleAmbientOcclusionIntensityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleExposureFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleRayTracingFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleHeightFogFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleCloudFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleDarkModeFromUI();
+    UFUNCTION()
+    void CycleVSyncFromUI();
+    UFUNCTION()
+    void CycleShadowsFromUI();
+
+    UFUNCTION()
+    void CycleTouchInterfaceFromUI();
+    UFUNCTION()
+    void CycleFrameRateLimitFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleShadowQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings")
+    void CycleShadowDistanceMetersFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleTextureQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleMaxTextureResolutionFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleMaxRenderDistanceMetersFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleQualityProfileFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleViewDistanceQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleStreamingDistanceMultiplierFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleStreamingUnloadDistanceMultiplierFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleObjectStreamingRadiusMetersFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleStreamingSceneSpawnBudgetFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleStreamingNodeBudgetPerFrameFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleAntiAliasingQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CyclePostProcessingQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleEffectsQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleFoliageQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleShadingQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleGlobalIlluminationQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleReflectionQualityFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleDynamicGlobalIlluminationMethodFromUI();
+    UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
+    void CycleReflectionMethodFromUI();
+
+protected:
+    virtual void BuildNativeLayout() override;
+    virtual void ApplyNativeStyle() override;
+    virtual void BindNativeWidgets() override;
+
+private:
+    UPROPERTY(Transient) TObjectPtr<UTextBlock> NativeTitle;
+    UPROPERTY(Transient) TObjectPtr<UButton> NativeApply;
+    UPROPERTY(Transient) TObjectPtr<UButton> NativeBack;
+    UPROPERTY(Transient) TObjectPtr<UButton> NativeRenderingTabButton;
+    UPROPERTY(Transient) TObjectPtr<UButton> NativeControlsTabButton;
+    UPROPERTY(Transient) TObjectPtr<UScrollBox> NativeRenderingScroll;
+    UPROPERTY(Transient) TObjectPtr<UScrollBox> NativeControlsScroll;
+    UPROPERTY(Transient) TObjectPtr<UTextBlock> NativeKeyMappingsHeader;
+    UPROPERTY(Transient) TObjectPtr<UButton> NativeResetKeyMappingsButton;
+    UPROPERTY(Transient) TArray<TObjectPtr<UWidget>> NativeControls;
+    UPROPERTY(Transient) TArray<TWeakObjectPtr<UTextBlock>> NativeOptionLabels;
+    UFUNCTION() UWidget* GenerateNativeOption(FString Option);
+    UFUNCTION() void HandleRenderingTabClicked();
+    UFUNCTION() void HandleControlsTabClicked();
+    UPROPERTY(Transient) TArray<TObjectPtr<UTextBlock>> NativeValueLabels;
+    UPROPERTY(Transient) TArray<TObjectPtr<UTextBlock>> NativeFieldLabels;
+    TArray<ESettingsField> NativeControlFields;
+    UPROPERTY(Transient) TArray<TObjectPtr<UTextBlock>> NativeKeyActionLabels;
+    UPROPERTY(Transient) TArray<TObjectPtr<UButton>> NativeKeyMappingButtons;
+    TArray<FName> NativeKeyActionIds;
+    UPROPERTY(Transient) TArray<TObjectPtr<USettingsKeyMappingBinding>> KeyMappingBindings;
+    ESettingsTab ActiveTab = ESettingsTab::Rendering;
+    FName ListeningKeyActionId = NAME_None;
+    TMap<FName, FName> PendingKeyMappings;
+    void RefreshKeyMappingButtons();
+    void UpdateTabAppearance();
+    FText GetKeyMappingButtonText(FName ActionId) const;
+
+    void CollectAssignedWidgetReferences();
+    void BindButtonEvents();
+    void UnbindButtonEvents();
+    void BindAssignedSettingButtons();
+    void RegisterValueTextBlock(ESettingsField Field, UTextBlock* TextBlock);
+    void BindAssignedSettingButton(ESettingsField Field, UButton* Button);
+    void BindFieldButton(ESettingsField Field, UButton* Button);
+    void UnbindFieldButton(ESettingsField Field, UButton* Button);
+    void RefreshRegisteredControls();
+    void RefreshGeneratedSettingWidgets();
+    USettingControlWidget* CreateGeneratedSettingWidget(ESettingsField Field);
+    void RemoveControlBinding(ESettingsField Field);
+    float GetPendingNumericValue(ESettingsField Field) const;
+    void CopySettingsToPending(const UGameSettings* Settings);
+    void ApplyPendingToSettings(UGameSettings* Settings) const;
+    void CyclePendingValue(ESettingsField Field, int32 Direction);
+    bool TryMatchFieldName(const FString& Input, ESettingsField& OutField) const;
+
+    UButton* GetApplyButton() const { return AssignedApplyButton.Get(); }
+    UButton* GetConfirmButton() const { return AssignedConfirmButton.Get(); }
+    UButton* GetBackButton() const { return AssignedBackButton.Get(); }
+    UButton* GetCancelButton() const { return AssignedCancelButton.Get(); }
+
+    FText GetFieldValueTextFromPending(ESettingsField Field) const;
+    FText GetQualityText(int32 Value) const;
+    FText GetBoolText(bool bValue) const;
+    FText GetDynamicGlobalIlluminationMethodText(int32 Value) const;
+    FText GetReflectionMethodText(int32 Value) const;
+
+    TWeakObjectPtr<UTextBlock> AssignedTitleText;
+    TWeakObjectPtr<UButton> AssignedApplyButton;
+    TWeakObjectPtr<UButton> AssignedConfirmButton;
+    TWeakObjectPtr<UButton> AssignedBackButton;
+    TWeakObjectPtr<UButton> AssignedCancelButton;
+
+    TMap<ESettingsField, TWeakObjectPtr<UTextBlock>> RegisteredValueTextWidgets;
+    TMap<ESettingsField, TWeakObjectPtr<UButton>> RegisteredSettingButtons;
+
+    TArray<TWeakObjectPtr<UTextBlock>> ValueTextBlocks;
+    TArray<ESettingsField> ValueFields;
+
+    TMap<TWeakObjectPtr<UButton>, ESettingsField> BoundFieldButtons;
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<USettingsControlBinding>> ControlBindings;
+
+    TWeakObjectPtr<UVerticalBox> AssignedSettingsListBox;
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<USettingControlWidget>> GeneratedSettingWidgets;
+
+    float PendingMouseSensitivity = 1.0f;
+    float PendingBloomIntensity = 0.675f;
+    float PendingBloomThreshold = -1.0f;
+    float PendingAmbientOcclusionIntensity = 0.5f;
+    int32 PendingExposure = -11;
+    float PendingAutoExposureMinEV = -5.0f;
+    float PendingAutoExposureMaxEV = 13.0f;
+    bool bPendingRayTracing = true;
+    bool bPendingHeightFog = true;
+    bool bPendingCloud = true;
+    bool bPendingDarkMode = false;
+    bool bPendingVSync = false;
+    bool bPendingShadows = true;
+    bool bPendingTouchInterface = false;
+    float PendingTouchButtonScale = 1.0f;
+    int32 PendingFrameRateLimit = 0;
+    int32 PendingShadowQuality = 2;
+    int32 PendingShadowDistanceMeters = 2048;
+    int32 PendingTextureQuality = 2;
+    int32 PendingMaxTextureResolution = 768;
+    int32 PendingViewDistanceQuality = 2;
+    int32 PendingMaxRenderDistanceMeters = 8192;
+    bool bRefreshingControls = false;
+    int32 GetPendingQualityProfileIndex() const;
+    void SetPendingQualityProfile(int32 Quality);
+    float PendingStreamingDistanceMultiplier = 64.0f;
+    float PendingStreamingUnloadDistanceMultiplier = 1.10f;
+    float PendingObjectStreamingRadiusMeters = 2048.0f;
+    int32 PendingStreamingSceneSpawnBudget = 32;
+    int32 PendingStreamingNodeBudgetPerFrame = 256;
+    int32 PendingAntiAliasingQuality = 2;
+    int32 PendingPostProcessingQuality = 2;
+    int32 PendingEffectsQuality = 2;
+    int32 PendingFoliageQuality = 2;
+    int32 PendingShadingQuality = 2;
+    int32 PendingGlobalIlluminationQuality = 2;
+    int32 PendingReflectionQuality = 2;
+    int32 PendingDynamicGlobalIlluminationMethod = 1;
+    int32 PendingReflectionMethod = 1;
+};

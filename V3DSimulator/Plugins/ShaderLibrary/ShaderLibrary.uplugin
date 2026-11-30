@@ -1,0 +1,25 @@
+{
+  "FileVersion": 3,
+  "Version": 2,
+  "VersionName": "1.2.0",
+  "FriendlyName": "Shader Library",
+  "Description": "Shared shaders, selective lit Toon rendering, runtime weather.",
+  "Category": "Rendering",
+  "CreatedBy": "BxKangKi",
+  "CanContainContent": true,
+  "IsBetaVersion": false,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "ShaderLibrary",
+      "Type": "Runtime",
+      "LoadingPhase": "PostConfigInit"
+    }
+  ],
+  "Plugins": [
+    {
+      "Name": "Niagara",
+      "Enabled": true
+    }
+  ]
+}
