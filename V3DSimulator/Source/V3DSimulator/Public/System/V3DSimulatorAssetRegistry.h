@@ -318,8 +318,7 @@ public:
     TSoftObjectPtr<UInputAction> SprintAction;
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Input")
     TSoftObjectPtr<UInputAction> CrouchAction;
-    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Input")
-    TSoftObjectPtr<UInputAction> FlyAction;
+    // Flying is now toggled by double-tapping Jump (Minecraft-style); FlyAction removed.
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Input")
     TSoftObjectPtr<UInputAction> RagdollAction;
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Input")

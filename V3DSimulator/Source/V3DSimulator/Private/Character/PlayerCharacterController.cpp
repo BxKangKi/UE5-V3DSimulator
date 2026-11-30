@@ -205,7 +205,6 @@ void APlayerCharacterController::ResolveCentralAssets()
     JumpAction = ResolveAction(Registry->JumpAction);
     SprintAction = ResolveAction(Registry->SprintAction);
     CrouchAction = ResolveAction(Registry->CrouchAction);
-    FlyAction = ResolveAction(Registry->FlyAction);
     RagdollAction = ResolveAction(Registry->RagdollAction);
     InteractAction = ResolveAction(Registry->InteractAction);
     ToggleFirstPersonAction = ResolveAction(Registry->ToggleFirstPersonAction);
@@ -715,7 +714,9 @@ void APlayerCharacterController::UpdateFromGameUpdate(float DeltaSeconds)
         }
     }
     RefreshSurvivalHUD();
+    RefreshCreatorHUDVisibility();
     RefreshTouchControlsHUD();
+    UpdateAutoFollowCamera(DeltaSeconds);
 }
 
 void APlayerCharacterController::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -794,6 +795,93 @@ void APlayerCharacterController::RefreshSurvivalHUD()
     if (SurvivalHUDWidget->GetVisibility() != Visibility) SurvivalHUDWidget->SetVisibility(Visibility);
     if (bShowHealth)
         SurvivalHUDWidget->SetHealth(PlayerHealthDisplayState.CurrentHealth, PlayerHealthDisplayState.MaximumHealth);
+}
+
+bool APlayerCharacterController::IsAutoFollowCameraEnabled() const
+{
+    const UGameManagerSubSystem* Manager = IsValid(SubSystem.Get())
+        ? SubSystem.Get() : UGameManagerSubSystem::FindGameManager(this);
+    const UGameSettings* Settings = IsValid(Manager) ? Manager->GetGameSettings() : nullptr;
+    return IsValid(Settings) && Settings->bAutoFollowPlayerFacingCamera;
+}
+
+void APlayerCharacterController::RefreshCreatorHUDVisibility()
+{
+    if (!IsLocalController() || !IsValid(CreatorHUDWidget))
+    {
+        return;
+    }
+
+    const bool bHideForPauseOrOverlay = !IsValid(GetPawn())
+        || (IsValid(SubSystem) && (SubSystem->IsWorldLoading() || SubSystem->GetGamePaused()))
+        || bMenuWorldTravelPending
+        || (IsValid(PauseMenuWidget) && PauseMenuWidget->IsVisible())
+        || (IsValid(SettingsMenuWidget) && SettingsMenuWidget->IsVisible());
+
+    const ESlateVisibility TargetVisibility = bHideForPauseOrOverlay
+        ? ESlateVisibility::Collapsed
+        : ESlateVisibility::SelfHitTestInvisible;
+    if (CreatorHUDWidget->GetVisibility() != TargetVisibility)
+    {
+        CreatorHUDWidget->SetVisibility(TargetVisibility);
+    }
+    if (!bHideForPauseOrOverlay)
+    {
+        // Keep touch-only inventory button & aim crosshair synchronized cleanly.
+        CreatorHUDWidget->RefreshToolbar();
+    }
+}
+
+void APlayerCharacterController::UpdateAutoFollowCamera(const float DeltaSeconds)
+{
+    if (!IsLocalController() || !IsAutoFollowCameraEnabled()
+        || bUIInputMode || bMenuWorldTravelPending
+        || !FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0.0f)
+    {
+        return;
+    }
+
+    if (IsValid(SubSystem) && (SubSystem->IsWorldLoading() || SubSystem->GetGamePaused()))
+    {
+        return;
+    }
+
+    APawn* ControlledPawn = GetPawn();
+    if (!IsValid(ControlledPawn))
+    {
+        return;
+    }
+
+    FVector TargetForward = ControlledPawn->GetActorForwardVector();
+    if (const ACharacterController* CharCtrl = Cast<ACharacterController>(ControlledPawn))
+    {
+        if (const USkeletalMeshComponent* CharMesh = CharCtrl->GetMesh(); IsValid(CharMesh))
+        {
+            // Skeletal meshes in UE use +Y as visual forward (or actor forward); use actor forward when moving.
+            const FVector Vel = CharCtrl->GetVelocity();
+            if (Vel.SizeSquared2D() > 400.0f)
+            {
+                TargetForward = FVector(Vel.X, Vel.Y, 0.0f).GetSafeNormal();
+            }
+            else
+            {
+                TargetForward = CharCtrl->GetActorForwardVector();
+            }
+        }
+    }
+
+    if (TargetForward.IsNearlyZero() || TargetForward.ContainsNaN())
+    {
+        return;
+    }
+
+    const FRotator CurrentRot = GetControlRotation();
+    const FRotator DesiredRot(CurrentRot.Pitch, TargetForward.Rotation().Yaw, CurrentRot.Roll);
+    const FRotator NewRot = FMath::RInterpTo(CurrentRot, DesiredRot, FMath::Clamp(DeltaSeconds, 0.0f, 0.1f), 5.5f);
+    if (!NewRot.ContainsNaN())
+    {
+        SetControlRotation(NewRot);
+    }
 }
 
 bool APlayerCharacterController::IsTouchInterfaceEnabled() const
@@ -1300,7 +1388,6 @@ void APlayerCharacterController::ApplyConfiguredInputMappingContexts()
             ApplyIfSet(TEXT("Jump"), JumpAction.Get());
             ApplyIfSet(TEXT("Sprint"), SprintAction.Get());
             ApplyIfSet(TEXT("Crouch"), CrouchAction.Get());
-            ApplyIfSet(TEXT("Fly"), FlyAction.Get());
             ApplyIfSet(TEXT("Ragdoll"), RagdollAction.Get());
             ApplyIfSet(TEXT("Interact"), InteractAction.Get());
             ApplyIfSet(TEXT("ToggleFirstPerson"), ToggleFirstPersonAction.Get());
@@ -1406,10 +1493,6 @@ void APlayerCharacterController::BindConfiguredInputActions()
         EnhancedInputComponent->BindAction(CrouchAction.Get(), ETriggerEvent::Completed, this, &APlayerCharacterController::Input_CrouchCompleted);
         EnhancedInputComponent->BindAction(CrouchAction.Get(), ETriggerEvent::Canceled, this, &APlayerCharacterController::Input_CrouchCompleted);
     }
-    if (FlyAction)
-    {
-        EnhancedInputComponent->BindAction(FlyAction.Get(), ETriggerEvent::Started, this, &APlayerCharacterController::Input_FlyPressed);
-    }
     if (RagdollAction)
     {
         EnhancedInputComponent->BindAction(RagdollAction.Get(), ETriggerEvent::Started, this, &APlayerCharacterController::Input_RagdollPressed);
@@ -1507,7 +1590,6 @@ int32 APlayerCharacterController::CountAssignedEnhancedInputActions() const
     CountIfValid(JumpAction.Get());
     CountIfValid(SprintAction.Get());
     CountIfValid(CrouchAction.Get());
-    CountIfValid(FlyAction.Get());
     CountIfValid(RagdollAction.Get());
     CountIfValid(ToggleFirstPersonAction.Get());
     CountIfValid(ChangeCharacterAction.Get());
@@ -1634,7 +1716,7 @@ float APlayerCharacterController::GetEffectiveLookSensitivity() const
 
 void APlayerCharacterController::Input_Look(const FVector2D& LookValue)
 {
-    if (bUIInputMode || IsLookInputIgnored())
+    if (bUIInputMode || IsLookInputIgnored() || IsAutoFollowCameraEnabled())
     {
         return;
     }
@@ -1668,6 +1750,16 @@ void APlayerCharacterController::Input_JumpStarted()
 
     if (ACharacterController* CharacterCtrl = Cast<ACharacterController>(GetPawn()))
     {
+        const UWorld* World = GetWorld();
+        const double Now = World ? World->GetTimeSeconds() : FPlatformTime::Seconds();
+        constexpr double DoubleTapJumpWindowSeconds = 0.30;
+        if (LastJumpPressTime >= 0.0 && (Now - LastJumpPressTime) <= DoubleTapJumpWindowSeconds)
+        {
+            LastJumpPressTime = -10.0;
+            CharacterCtrl->Flying();
+            return;
+        }
+        LastJumpPressTime = Now;
         CharacterCtrl->Jumping(true);
     }
 }

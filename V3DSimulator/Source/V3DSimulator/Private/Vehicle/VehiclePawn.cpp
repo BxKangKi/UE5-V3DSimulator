@@ -3044,9 +3044,9 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
     // very small HighSpeedSteeringAngleDegrees value; the v3 authority scale upgrades those files
     // without rewriting them and still caps the result at the low-speed steering lock.
     const float HighSpeedSteeringAuthority = FMath::Clamp(
-        HighSpeedSteeringAuthorityScale * FMath::Lerp(1.0f, 1.15f, SteeringSpeedAlpha),
-        1.0f,
-        2.0f);
+        HighSpeedSteeringAuthorityScale,
+        0.75f,
+        1.10f);
     const float EffectiveHighSpeedSteeringDegrees = FMath::Clamp(
         HighSpeedSteeringAngleDegrees * HighSpeedSteeringAuthority,
         1.0f,
@@ -3952,7 +3952,7 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         const float BicycleYawRate = YawDirectionSign * EffectiveYawSpeed * FMath::Tan(BaseSteeringAngle) / FMath::Max(80.0f, Wheelbase);
         // Real-world centripetal acceleration cap (~1.35g = 1323 cm/s^2): at highway speed,
         // a real car cannot physically yaw faster than a_lat_max / v without spinning out.
-        const float CentripetalYawCap = 1323.0f / FMath::Max(550.0f, AbsBodyForwardSpeed);
+        const float CentripetalYawCap = 833.0f / FMath::Max(650.0f, AbsBodyForwardSpeed);
         const float PhysicalYawRateLimit = FMath::Min(FMath::Max(0.75f, MaxAngularVelocityRadians), CentripetalYawCap);
         const float DesiredYawRate = FMath::Clamp(
             BicycleYawRate,

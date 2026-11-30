@@ -56,9 +56,77 @@ void UCreatorHUDWidget::BuildNativeLayout()
     NativeMessage = AddText(StatusBox, FText::GetEmpty());
 
     NativeToolbarPanel = AddPanel(FVector2D(7.f * (GetToolbarSlotExtent() + 6.f) + 12.f, GetToolbarSlotExtent() + 18.f), ToolbarOffset, FVector2D(.5, 1), FVector2D(.5, 1));
+    UHorizontalBox* ToolbarRow = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("CreatorToolbarRow"));
     NativeToolbar = WidgetTree->ConstructWidget<UUniformGridPanel>(UUniformGridPanel::StaticClass(), TEXT("CreatorToolbarGrid"));
     NativeToolbar->SetSlotPadding(FMargin(3));
-    NativeToolbarPanel->SetContent(NativeToolbar);
+    ToolbarRow->AddChildToHorizontalBox(NativeToolbar);
+
+    // Touch-only Inventory button right next to the 7-slot hotbar.
+    const float InitSlotExtent = GetToolbarSlotExtent();
+    NativeTouchInventoryButton = Cast<UMenuButtonWidget>(UUserWidget::CreateWidgetInstance(*this, UMenuButtonWidget::StaticClass(), NAME_None));
+    if (IsValid(NativeTouchInventoryButton))
+    {
+        NativeTouchInventoryButton->SetIsFocusable(false);
+        NativeTouchInventoryButton->ButtonMinSize = FVector2D(InitSlotExtent, InitSlotExtent);
+        NativeTouchInventoryButton->ContentPadding = FMargin(2);
+        NativeTouchInventoryButton->FontObject = FontObject;
+        NativeTouchInventoryButton->FontOutlineSize = FontOutlineSize;
+        NativeTouchInventoryButton->ApplyButtonTheme(TextColor, ButtonColor, HoveredButtonTint, FMath::Clamp(BodyFontSize, 10, 12), InitSlotExtent);
+        NativeTouchInventoryButton->ConfigureButton(TEXT("Inventory:0"), TEXT("INV"));
+        NativeTouchInventoryButton->OnButtonClicked.AddUniqueDynamic(this, &UCreatorHUDWidget::HandleNativeAction);
+        NativeTouchInventorySize = WidgetTree->ConstructWidget<USizeBox>(USizeBox::StaticClass(), TEXT("TouchInventorySizeBox"));
+        if (IsValid(NativeTouchInventorySize))
+        {
+            NativeTouchInventorySize->SetWidthOverride(InitSlotExtent);
+            NativeTouchInventorySize->SetHeightOverride(InitSlotExtent);
+            NativeTouchInventorySize->SetContent(NativeTouchInventoryButton);
+            NativeTouchInventorySize->SetVisibility(ESlateVisibility::Collapsed);
+            if (UHorizontalBoxSlot* InvSlot = ToolbarRow->AddChildToHorizontalBox(NativeTouchInventorySize))
+            {
+                InvSlot->SetPadding(FMargin(6.0f, 3.0f, 3.0f, 3.0f));
+                InvSlot->SetVerticalAlignment(VAlign_Center);
+            }
+        }
+    }
+    NativeToolbarPanel->SetContent(ToolbarRow);
+
+    // Center-screen Aiming Crosshair (+), visible only while placement aiming is active.
+    if (UCanvasPanel* RootCanvas = Cast<UCanvasPanel>(NativeToolbarPanel->GetParent()))
+    {
+        NativeAimCrosshair = WidgetTree->ConstructWidget<UCanvasPanel>(UCanvasPanel::StaticClass(), TEXT("AimCrosshairCanvas"));
+        if (IsValid(NativeAimCrosshair))
+        {
+            NativeAimCrosshair->SetVisibility(ESlateVisibility::Collapsed);
+            if (UCanvasPanelSlot* CrossSlot = RootCanvas->AddChildToCanvas(NativeAimCrosshair))
+            {
+                CrossSlot->SetAnchors(FAnchors(0.5f, 0.5f, 0.5f, 0.5f));
+                CrossSlot->SetAlignment(FVector2D(0.5f, 0.5f));
+                CrossSlot->SetPosition(FVector2D::ZeroVector);
+                CrossSlot->SetSize(FVector2D(36.0f, 36.0f));
+                CrossSlot->SetZOrder(20);
+            }
+            const FLinearColor CrossColor(1.0f, 0.92f, 0.65f, 0.92f);
+            auto AddCrossBar = [&](const FName Name, const FVector2D& Pos, const FVector2D& Size)
+            {
+                if (UBorder* Bar = WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass(), Name))
+                {
+                    Bar->SetVisibility(ESlateVisibility::HitTestInvisible);
+                    Bar->SetBrushColor(CrossColor);
+                    if (UCanvasPanelSlot* BarSlot = NativeAimCrosshair->AddChildToCanvas(Bar))
+                    {
+                        BarSlot->SetAnchors(FAnchors(0.5f, 0.5f, 0.5f, 0.5f));
+                        BarSlot->SetAlignment(FVector2D(0.5f, 0.5f));
+                        BarSlot->SetPosition(Pos);
+                        BarSlot->SetSize(Size);
+                    }
+                }
+            };
+            AddCrossBar(TEXT("AimCrossTop"), FVector2D(0.0f, -9.0f), FVector2D(2.5f, 10.0f));
+            AddCrossBar(TEXT("AimCrossBottom"), FVector2D(0.0f, 9.0f), FVector2D(2.5f, 10.0f));
+            AddCrossBar(TEXT("AimCrossLeft"), FVector2D(-9.0f, 0.0f), FVector2D(10.0f, 2.5f));
+            AddCrossBar(TEXT("AimCrossRight"), FVector2D(9.0f, 0.0f), FVector2D(10.0f, 2.5f));
+        }
+    }
 
     NativeItemsPanel = AddPanel(PanelSize, FVector2D::ZeroVector);
     if (UCanvasPanelSlot* ItemsPanelSlot = Cast<UCanvasPanelSlot>(NativeItemsPanel->Slot)) ItemsPanelSlot->SetZOrder(10);
@@ -214,6 +282,7 @@ void UCreatorHUDWidget::HandleNativeAction(const FString& Key)
     const int32 Index = FCString::Atoi(*IndexText);
     if (Prefix == TEXT("Toolbar")) SelectToolbarSlotFromUI(Index);
     else if (Prefix == TEXT("Item")) SelectAvailableItemFromUI(Index);
+    else if (Prefix == TEXT("Inventory")) ToggleItemListFromUI();
 }
 
 void UCreatorHUDWidget::PreviousItemPage()
@@ -386,11 +455,39 @@ void UCreatorHUDWidget::RefreshToolbar()
     const UGameSettings* Settings = IsValid(Manager) ? Manager->GetGameSettings() : nullptr;
     const bool bTouchMode = IsValid(Settings) && Settings->bEnableTouchInterface;
 
+    if (IsValid(NativeAimCrosshair))
+    {
+        const ESlateVisibility CrossVis = bAiming ? ESlateVisibility::HitTestInvisible : ESlateVisibility::Collapsed;
+        if (NativeAimCrosshair->GetVisibility() != CrossVis)
+        {
+            NativeAimCrosshair->SetVisibility(CrossVis);
+        }
+    }
+
+    if (IsValid(NativeTouchInventorySize))
+    {
+        const float SlotExtent = GetToolbarSlotExtent();
+        NativeTouchInventorySize->SetWidthOverride(SlotExtent);
+        NativeTouchInventorySize->SetHeightOverride(SlotExtent);
+        const ESlateVisibility InvVis = bTouchMode ? ESlateVisibility::Visible : ESlateVisibility::Collapsed;
+        if (NativeTouchInventorySize->GetVisibility() != InvVis)
+        {
+            NativeTouchInventorySize->SetVisibility(InvVis);
+        }
+    }
+
     if (IsValid(NativeToolbarPanel))
     {
         const FLinearColor AimPanelHighlight(0.88f, 0.50f, 0.12f, 0.92f);
         NativeToolbarPanel->SetBrushColor(bAiming ? AimPanelHighlight : PanelColor);
         NativeToolbarPanel->SetVisibility(bTouchMode ? ESlateVisibility::Visible : ESlateVisibility::SelfHitTestInvisible);
+        if (UCanvasPanelSlot* ToolbarPanelSlot = Cast<UCanvasPanelSlot>(NativeToolbarPanel->Slot))
+        {
+            const float SlotExtent = GetToolbarSlotExtent();
+            const float SlotCount = bTouchMode ? 8.f : 7.f;
+            const float ExtraGap = bTouchMode ? 6.f : 0.f;
+            ToolbarPanelSlot->SetSize(FVector2D(SlotCount * (SlotExtent + 6.f) + 12.f + ExtraGap, SlotExtent + 18.f));
+        }
     }
 
     const FLinearColor AimSelectedSlotColor(0.96f, 0.62f, 0.14f, 1.0f);

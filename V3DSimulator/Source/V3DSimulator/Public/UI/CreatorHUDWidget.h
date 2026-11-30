@@ -168,6 +168,9 @@ private:
     UPROPERTY(Transient) TArray<TObjectPtr<UMenuButtonWidget>> NativeToolbarButtons;
     UPROPERTY(Transient) TArray<TObjectPtr<UMenuButtonWidget>> NativeInventoryButtons;
     UPROPERTY(Transient) TArray<TObjectPtr<USizeBox>> NativeToolbarSizes;
+    UPROPERTY(Transient) TObjectPtr<UMenuButtonWidget> NativeTouchInventoryButton;
+    UPROPERTY(Transient) TObjectPtr<USizeBox> NativeTouchInventorySize;
+    UPROPERTY(Transient) TObjectPtr<UCanvasPanel> NativeAimCrosshair;
     TArray<FString> VisibleInventorySignature;
     int32 CurrentItemPage = 0;
     float PlacementRefreshElapsed = 0.f;

@@ -840,6 +840,7 @@ private:
     float CachedPlacementGridRadius = 0.0f;
     bool bPlacementGridBuilt = false;
     TWeakObjectPtr<ADynamicActor> PlacementPreviewActor;
+    TWeakObjectPtr<AActor> PlacementVehiclePreviewActor;
     FString PlacementPreviewModelReference;
     int32 PlacementPreviewStyledMeshCount = 0;
     bool bIsSavingScene = false;

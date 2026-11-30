@@ -341,6 +341,9 @@ public:
 
     UFUNCTION()
     void CycleTouchInterfaceFromUI();
+
+    UFUNCTION()
+    void CycleAutoCameraFollowFromUI();
     UFUNCTION()
     void CycleFrameRateLimitFromUI();
     UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
@@ -486,6 +489,7 @@ private:
     bool bPendingShadows = true;
     bool bPendingTouchInterface = false;
     float PendingTouchButtonScale = 1.0f;
+    bool bPendingAutoCameraFollow = false;
     int32 PendingFrameRateLimit = 0;
     int32 PendingShadowQuality = 2;
     int32 PendingShadowDistanceMeters = 2048;

@@ -68,6 +68,7 @@ TSharedRef<FJsonObject> UGameSettings::Serialization()
     Json->SetBoolField(TEXT("bEnableShadows"), bEnableShadows);
     Json->SetBoolField(TEXT("bEnableTouchInterface"), bEnableTouchInterface);
     Json->SetNumberField(TEXT("TouchButtonScale"), GetClampedTouchButtonScale());
+    Json->SetBoolField(TEXT("bAutoFollowPlayerFacingCamera"), bAutoFollowPlayerFacingCamera);
     Json->SetNumberField(TEXT("FrameRateLimit"), FrameRateLimit);
     if (!KeyMappings.IsEmpty())
     {
@@ -132,6 +133,7 @@ bool UGameSettings::Deserialization(TSharedPtr<FJsonObject> Json)
         Json->TryGetBoolField(TEXT("bEnableTouchInterface"), bEnableTouchInterface);
         Json->TryGetNumberField(TEXT("TouchButtonScale"), TouchButtonScale);
         TouchButtonScale = GetClampedTouchButtonScale();
+        Json->TryGetBoolField(TEXT("bAutoFollowPlayerFacingCamera"), bAutoFollowPlayerFacingCamera);
         int32 LoadedFps = FrameRateLimit;
         if (Json->TryGetNumberField(TEXT("FrameRateLimit"), LoadedFps))
         {

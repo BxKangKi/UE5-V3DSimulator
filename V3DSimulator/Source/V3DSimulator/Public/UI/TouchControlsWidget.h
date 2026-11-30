@@ -2,9 +2,12 @@
 
 /**
  * @file TouchControlsWidget.h
- * Native multi-touch and pointer-friendly gameplay overlay with an analog movement stick,
- * jump button, crouch toggle, right-click aim toggle, left-click action button,
- * dynamic scale support, and background drag camera look.
+ * Native multi-touch and pointer-friendly gameplay overlay with:
+ * - Bottom-left analog movement stick
+ * - Top-center Pause and Chat buttons
+ * - Bottom-right LMB (hold to toggle Aim, tap while aiming to place & release Aim),
+ *   Jump (double-tap to Fly), Crouch toggle, and Interact buttons
+ * - Dynamic scale support (0.5x - 2.0x) and optional background-drag camera look.
  */
 
 #pragma once
@@ -55,8 +58,10 @@ private:
         Stick,
         Jump,
         Crouch,
-        Aim,
+        Interact,
         LeftClick,
+        Pause,
+        Chat,
         CameraLook
     };
 
@@ -64,8 +69,11 @@ private:
     UBorder* CreateActionButton(
         UCanvasPanel* RootCanvas,
         const FName WidgetName,
+        const FAnchors& Anchors,
+        const FVector2D& Alignment,
         const FVector2D& Size,
         const FVector2D& Position,
+        float CornerRadius,
         const FText& Label,
         TObjectPtr<UTextBlock>& OutLabel);
     void ApplyRoundedStyle(UBorder* Border, const FLinearColor& FillColor, const FLinearColor& OutlineColor, float CornerRadius, float OutlineWidth = 2.0f) const;
@@ -87,14 +95,20 @@ private:
     UPROPERTY(Transient) TObjectPtr<UBorder> LeftClickBorder;
     UPROPERTY(Transient) TObjectPtr<UTextBlock> LeftClickLabel;
 
-    UPROPERTY(Transient) TObjectPtr<UBorder> AimToggleBorder;
-    UPROPERTY(Transient) TObjectPtr<UTextBlock> AimToggleLabel;
-
     UPROPERTY(Transient) TObjectPtr<UBorder> JumpBorder;
     UPROPERTY(Transient) TObjectPtr<UTextBlock> JumpLabel;
 
     UPROPERTY(Transient) TObjectPtr<UBorder> CrouchToggleBorder;
     UPROPERTY(Transient) TObjectPtr<UTextBlock> CrouchToggleLabel;
+
+    UPROPERTY(Transient) TObjectPtr<UBorder> InteractBorder;
+    UPROPERTY(Transient) TObjectPtr<UTextBlock> InteractLabel;
+
+    UPROPERTY(Transient) TObjectPtr<UBorder> PauseBorder;
+    UPROPERTY(Transient) TObjectPtr<UTextBlock> PauseLabel;
+
+    UPROPERTY(Transient) TObjectPtr<UBorder> ChatBorder;
+    UPROPERTY(Transient) TObjectPtr<UTextBlock> ChatLabel;
 
     int32 StickPointerId = INDEX_NONE;
     int32 JumpPointerId = INDEX_NONE;
@@ -104,16 +118,17 @@ private:
     FVector2D StickAxis = FVector2D::ZeroVector;
     FVector2D LastLookScreenPos = FVector2D::ZeroVector;
     float AppliedScale = 1.0f;
+    float LeftClickHoldElapsed = 0.0f;
+    bool bLeftClickHoldTriggeredAim = false;
+    bool bLeftClickStartedWhileAiming = false;
     bool bHasSentNonZeroStick = false;
     bool bCrouchToggled = false;
     bool bLastAimActiveVisual = false;
-    bool bLastCrouchVisual = false;
-    bool bLastJumpPressedVisual = false;
-    bool bLastLeftPressedVisual = false;
 
     static constexpr float BaseStickDiameter = 192.0f;
     static constexpr float BaseStickKnobDiameter = 74.0f;
     static constexpr float BaseStickMaxRadius = 62.0f;
     static constexpr float StickDeadZone = 0.08f;
     static constexpr float TouchLookScale = 0.18f;
+    static constexpr float LeftClickHoldAimThresholdSeconds = 0.35f;
 };

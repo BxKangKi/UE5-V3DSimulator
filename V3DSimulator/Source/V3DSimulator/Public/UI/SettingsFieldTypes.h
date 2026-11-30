@@ -50,7 +50,8 @@ enum class ESettingsField : uint8
     FrameRateLimit UMETA(DisplayName="Max Frame Rate"),
     Shadows UMETA(DisplayName="Shadows"),
     TouchInterface UMETA(DisplayName="Touch Interface"),
-    TouchButtonScale UMETA(DisplayName="Touch Button Size")
+    TouchButtonScale UMETA(DisplayName="Touch Button Size"),
+    AutoCameraFollow UMETA(DisplayName="Auto Follow Camera")
 };
 
 UENUM(BlueprintType)

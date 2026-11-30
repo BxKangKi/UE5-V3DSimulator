@@ -115,6 +115,10 @@ public:
     UFUNCTION(BlueprintPure, Category="Settings|Input")
     float GetClampedTouchButtonScale() const { return FMath::IsFinite(TouchButtonScale) ? FMath::Clamp(TouchButtonScale, 0.5f, 2.0f) : 1.0f; }
 
+    /** Disables manual camera look input and automatically rotates the camera toward player facing. */
+    UPROPERTY(Config, EditAnywhere, BlueprintReadWrite, Category="SettingData|Input")
+    bool bAutoFollowPlayerFacingCamera = false;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SettingData|Quality", meta=(ClampMin="0", ClampMax="3"))
     int32 ShadowQuality = 2;
 

@@ -4257,7 +4257,7 @@ bool UGameManagerSubSystem::ShouldShowPlacementGrid() const
         && bPlacementAimActive
         && bLastTraceHasPlacementLocation
         && !bItemListWindowOpen
-        && (CurrentMode == EToolMode::PlaceStatic || CurrentMode == EToolMode::PlaceProp);
+        && (CurrentMode == EToolMode::PlaceStatic || CurrentMode == EToolMode::PlaceProp || CurrentMode == EToolMode::PlaceVehicle);
 }
 
 void UGameManagerSubSystem::UpdatePlacementGrid()
@@ -4302,6 +4302,11 @@ void UGameManagerSubSystem::ClearPlacementSilhouette()
         PreviewActor->Destroy();
     }
     PlacementPreviewActor.Reset();
+    if (AActor* VehiclePreview = PlacementVehiclePreviewActor.Get(); IsValid(VehiclePreview))
+    {
+        VehiclePreview->Destroy();
+    }
+    PlacementVehiclePreviewActor.Reset();
     PlacementPreviewModelReference.Empty();
     PlacementPreviewStyledMeshCount = 0;
 }
@@ -4496,6 +4501,120 @@ void UGameManagerSubSystem::UpdatePlacementSilhouette()
     const FVector PreviewLoc = (Item.Kind == EToolbarItemKind::Vehicle)
         ? (LastPreviewLocation + FVector(0.0f, 0.0f, 20.0f))
         : LastPreviewLocation;
+
+    // Vehicles are rejected by ADynamicActor::LoadDynamic(), so render a dedicated lightweight
+    // translucent bounding-box guide mesh directly for vehicle placement previews.
+    if (Item.Kind == EToolbarItemKind::Vehicle)
+    {
+        if (ADynamicActor* OldDynamic = PlacementPreviewActor.Get(); IsValid(OldDynamic))
+        {
+            OldDynamic->Destroy();
+            PlacementPreviewActor.Reset();
+        }
+
+        AActor* VehiclePreview = PlacementVehiclePreviewActor.Get();
+        if (!IsValid(VehiclePreview) || PlacementPreviewModelReference != Item.ModelReference)
+        {
+            if (IsValid(VehiclePreview))
+            {
+                VehiclePreview->Destroy();
+            }
+            PlacementVehiclePreviewActor.Reset();
+
+            FActorSpawnParameters Params;
+            Params.Owner = SessionOwner.Get();
+            Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+            Params.ObjectFlags = RF_Transient;
+            VehiclePreview = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform(PreviewRot, PreviewLoc), Params);
+            if (!IsValid(VehiclePreview))
+            {
+                return;
+            }
+
+            UProceduralMeshComponent* BoxMesh = NewObject<UProceduralMeshComponent>(VehiclePreview, TEXT("VehiclePlacementGuideBox"));
+            if (!IsValid(BoxMesh))
+            {
+                VehiclePreview->Destroy();
+                return;
+            }
+            VehiclePreview->SetRootComponent(BoxMesh);
+            BoxMesh->RegisterComponent();
+            BoxMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+            BoxMesh->SetCollisionResponseToAllChannels(ECR_Ignore);
+            BoxMesh->SetGenerateOverlapEvents(false);
+            BoxMesh->SetCastShadow(false);
+            BoxMesh->SetReceivesDecals(false);
+            BoxMesh->SetCanEverAffectNavigation(false);
+            BoxMesh->SetRenderCustomDepth(true);
+
+            // Standard vehicle footprint guide box (approx. 3.6m x 1.8m x 1.35m, resting on ground).
+            const FVector Min(-180.0f, -90.0f, 0.0f);
+            const FVector Max(180.0f, 90.0f, 135.0f);
+            const TArray<FVector> BoxVerts = {
+                FVector(Min.X, Min.Y, Min.Z), FVector(Max.X, Min.Y, Min.Z),
+                FVector(Max.X, Max.Y, Min.Z), FVector(Min.X, Max.Y, Min.Z),
+                FVector(Min.X, Min.Y, Max.Z), FVector(Max.X, Min.Y, Max.Z),
+                FVector(Max.X, Max.Y, Max.Z), FVector(Min.X, Max.Y, Max.Z)
+            };
+            const TArray<int32> BoxTris = {
+                0, 2, 1, 0, 3, 2,
+                4, 5, 6, 4, 6, 7,
+                0, 1, 5, 0, 5, 4,
+                2, 3, 7, 2, 7, 6,
+                0, 4, 7, 0, 7, 3,
+                1, 2, 6, 1, 6, 5
+            };
+            TArray<FVector> Normals;
+            Normals.Init(FVector::UpVector, BoxVerts.Num());
+            TArray<FVector2D> UV0;
+            UV0.Init(FVector2D::ZeroVector, BoxVerts.Num());
+            TArray<FColor> Colors;
+            Colors.Init(FColor(50, 216, 255, 110), BoxVerts.Num());
+            TArray<FProcMeshTangent> Tangents;
+            BoxMesh->CreateMeshSection(0, BoxVerts, BoxTris, Normals, UV0, Colors, Tangents, false);
+
+            if (!IsValid(PlacementPreviewMaterial))
+            {
+                UMaterialInterface* BaseMat = PlacementGridMaterial.Get();
+                if (!IsValid(BaseMat))
+                {
+                    BaseMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/V3DRuntime/Materials/M_V3D_Translucent.M_V3D_Translucent"));
+                }
+                if (IsValid(BaseMat))
+                {
+                    PlacementPreviewMaterial = UMaterialInstanceDynamic::Create(BaseMat, this);
+                    if (IsValid(PlacementPreviewMaterial))
+                    {
+                        const FLinearColor GhostColor(0.20f, 0.85f, 1.0f, 0.38f);
+                        PlacementPreviewMaterial->SetVectorParameterValue(TEXT("Color"), GhostColor);
+                        PlacementPreviewMaterial->SetVectorParameterValue(TEXT("BaseColor"), GhostColor);
+                        PlacementPreviewMaterial->SetVectorParameterValue(TEXT("baseColorFactor"), GhostColor);
+                        PlacementPreviewMaterial->SetVectorParameterValue(TEXT("EmissiveColor"), FLinearColor(0.15f, 0.70f, 0.95f, 1.0f));
+                        PlacementPreviewMaterial->SetVectorParameterValue(TEXT("emissiveFactor"), FLinearColor(0.15f, 0.70f, 0.95f, 1.0f));
+                        PlacementPreviewMaterial->SetScalarParameterValue(TEXT("Opacity"), 0.38f);
+                        PlacementPreviewMaterial->SetScalarParameterValue(TEXT("Alpha"), 0.38f);
+                    }
+                }
+            }
+            if (IsValid(PlacementPreviewMaterial))
+            {
+                BoxMesh->SetMaterial(0, PlacementPreviewMaterial);
+            }
+
+            PlacementVehiclePreviewActor = VehiclePreview;
+            PlacementPreviewModelReference = Item.ModelReference;
+        }
+
+        VehiclePreview->SetActorHiddenInGame(false);
+        VehiclePreview->SetActorLocationAndRotation(LastPreviewLocation, PreviewRot, false, nullptr, ETeleportType::TeleportPhysics);
+        return;
+    }
+
+    if (AActor* OldVehiclePreview = PlacementVehiclePreviewActor.Get(); IsValid(OldVehiclePreview))
+    {
+        OldVehiclePreview->Destroy();
+        PlacementVehiclePreviewActor.Reset();
+    }
 
     ADynamicActor* PreviewActor = PlacementPreviewActor.Get();
     if (!IsValid(PreviewActor) || PlacementPreviewModelReference != Item.ModelReference)

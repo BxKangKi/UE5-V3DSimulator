@@ -89,7 +89,7 @@ public:
         float SmoothedThrottleInput = 0.0f;
         float SmoothedSteeringInput = 0.0f;
         float ThrottleInputInterpSpeed = 5.0f;
-        float SteeringInputRiseRate = 4.8f;
+        float SteeringInputRiseRate = 2.4f;
         float SteeringInputReturnRate = 14.0f;
         float SteeringInputSpeedDamping = 0.0f;
         float SteeringInputCurveExponent = 1.0f;
@@ -306,7 +306,7 @@ private:
     float SteeringTorque = 0.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="1.0", ClampMax="55.0"))
-    float MaxSteeringAngleDegrees = 42.0f;
+    float MaxSteeringAngleDegrees = 28.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
     float MinSteeringSpeedFactor = 0.30f;
@@ -318,18 +318,18 @@ private:
     float SteeringSpeedForFullAssist = 4300.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
-    float SteeringYawRateAssist = 95000.0f;
+    float SteeringYawRateAssist = 38000.0f;
 
     // Adds anti-understeer yaw assistance only after the configured high-speed threshold.
     // It remains proportional to yaw-rate error and front-wheel contact, so it does not pivot the car in place.
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
-    float HighSpeedYawAssistStrength = 240000.0f;
+    float HighSpeedYawAssistStrength = 85000.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="100.0"))
     float HighSpeedYawAssistStartSpeed = 700.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
-    float SteeringYawDamping = 95000.0f;
+    float SteeringYawDamping = 145000.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
     float MaxSteeringAssistTorque = 650000.0f;
@@ -337,7 +337,7 @@ private:
     // Small low-speed yaw helper used only as an anti-understeer assist. Normal turning now comes
     // from Ackermann front-wheel angles and tire lateral forces, not from a forced yaw-rate controller.
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
-    float LowSpeedSteeringYawAssistSpeed = 145.0f;
+    float LowSpeedSteeringYawAssistSpeed = 60.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.1"))
     float FrontSteeringGripMultiplier = 1.35f;
@@ -444,7 +444,7 @@ private:
     float EngineBrakingForce = 120000.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="1.0", ClampMax="45.0"))
-    float HighSpeedSteeringAngleDegrees = 16.0f;
+    float HighSpeedSteeringAngleDegrees = 8.5f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0", ClampMax="1.0"))
     float AckermannStrength = 1.0f;
@@ -478,7 +478,7 @@ private:
 
     // Rate-limits steering input so keyboard/gamepad input does not snap the chassis into a yaw impulse.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.1"))
-    float SteeringInputRiseRate = 4.8f;
+    float SteeringInputRiseRate = 2.4f;
 
     // Steering returns to center slightly faster than it moves toward full lock.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.1"))
@@ -486,11 +486,11 @@ private:
 
     // High speed reduces steering input rate, matching the slower hand-wheel motion of a real car.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.0", ClampMax="1.0"))
-    float SteeringInputSpeedDamping = 0.06f;
+    float SteeringInputSpeedDamping = 0.35f;
 
     // Curves low analog values for softer initial turn-in while still allowing full lock.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="1.0", ClampMax="3.0"))
-    float SteeringInputCurveExponent = 1.15f;
+    float SteeringInputCurveExponent = 1.65f;
 
     // Vehicle control is integrated in small deterministic steps. Every force/torque is applied as
     // Force * StepDelta impulse, so one second of input produces the same total impulse in normal

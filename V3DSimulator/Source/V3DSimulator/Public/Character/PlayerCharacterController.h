@@ -155,6 +155,9 @@ public:
     UFUNCTION(BlueprintCallable, Category="Input|Action")
     void Input_SecondaryToggle();
 
+    UFUNCTION(BlueprintPure, Category="Settings|Input")
+    bool IsAutoFollowCameraEnabled() const;
+
     /** Replaces the old GameManager F BindKey path. */
     UFUNCTION(BlueprintCallable, Category="Input|Vehicle")
     void Input_InteractPressed();
@@ -324,6 +327,8 @@ public:
     void RefreshAuthoritativePlayerHealthDisplay();
     void RefreshSurvivalHUD();
     void RefreshTouchControlsHUD();
+    void RefreshCreatorHUDVisibility();
+    void UpdateAutoFollowCamera(float DeltaSeconds);
     bool IsTouchInterfaceEnabled() const;
 
     /** True after an accepted request, including duplicate listeners fired by the same button click. */
@@ -362,8 +367,6 @@ public:
     UPROPERTY(Transient, BlueprintReadOnly, Category="Input|Enhanced Input|Character Actions")
     TObjectPtr<UInputAction> CrouchAction;
 
-    UPROPERTY(Transient, BlueprintReadOnly, Category="Input|Enhanced Input|Character Actions")
-    TObjectPtr<UInputAction> FlyAction;
 
     UPROPERTY(Transient, BlueprintReadOnly, Category="Input|Enhanced Input|Character Actions")
     TObjectPtr<UInputAction> RagdollAction;
@@ -500,6 +503,7 @@ private:
     FQuat GravityViewFrame = FQuat::Identity;
     int32 GameUpdateTickHandle = INDEX_NONE;
     double LastPrimaryInputTime = -1.0;
+    double LastJumpPressTime = -10.0;
     double LastSecondaryInputTime = -1.0;
     double LastInteractInputTime = -1.0;
     double LastToggleFirstPersonInputTime = -1.0;

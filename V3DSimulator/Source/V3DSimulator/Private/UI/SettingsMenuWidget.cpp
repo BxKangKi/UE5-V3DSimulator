@@ -74,6 +74,7 @@ namespace
             ESettingsField::MouseSensitivity,
             ESettingsField::TouchInterface,
             ESettingsField::TouchButtonScale,
+            ESettingsField::AutoCameraFollow,
             ESettingsField::DarkMode,
             ESettingsField::VSync,
             ESettingsField::FrameRateLimit,
@@ -124,7 +125,6 @@ namespace
             {TEXT("Jump"), TEXT("Jump"), EKeys::SpaceBar},
             {TEXT("Sprint"), TEXT("Sprint"), EKeys::LeftShift},
             {TEXT("Crouch"), TEXT("Crouch"), EKeys::LeftControl},
-            {TEXT("Fly"), TEXT("Fly"), EKeys::V},
             {TEXT("Ragdoll"), TEXT("Ragdoll"), EKeys::R},
             {TEXT("Interact"), TEXT("Interact"), EKeys::F},
             {TEXT("ToggleFirstPerson"), TEXT("First Person View"), EKeys::C},
@@ -151,7 +151,8 @@ namespace
     {
         return Field == ESettingsField::MouseSensitivity
             || Field == ESettingsField::TouchInterface
-            || Field == ESettingsField::TouchButtonScale;
+            || Field == ESettingsField::TouchButtonScale
+            || Field == ESettingsField::AutoCameraFollow;
     }
 
     bool IsAutomaticStreamingField(const ESettingsField Field)
@@ -273,6 +274,7 @@ namespace
         case ESettingsField::Shadows: return TEXT("Shadows");
         case ESettingsField::TouchInterface: return TEXT("TouchInterface");
         case ESettingsField::TouchButtonScale: return TEXT("TouchButtonScale");
+        case ESettingsField::AutoCameraFollow: return TEXT("AutoCameraFollow");
         case ESettingsField::ShadowQuality: return TEXT("ShadowQuality");
         case ESettingsField::ShadowDistanceMeters: return TEXT("ShadowDistanceMeters");
         case ESettingsField::TextureQuality: return TEXT("TextureQuality");
@@ -863,6 +865,7 @@ ESettingsControlType USettingsMenuWidget::GetSettingControlType(ESettingsField F
     case ESettingsField::VSync:
     case ESettingsField::Shadows:
     case ESettingsField::TouchInterface:
+    case ESettingsField::AutoCameraFollow:
         return ESettingsControlType::Toggle;
 
     case ESettingsField::MouseSensitivity:
@@ -930,6 +933,7 @@ bool USettingsMenuWidget::GetPendingBooleanSettingValue(ESettingsField Field) co
     case ESettingsField::VSync: return bPendingVSync;
     case ESettingsField::Shadows: return bPendingShadows;
     case ESettingsField::TouchInterface: return bPendingTouchInterface;
+    case ESettingsField::AutoCameraFollow: return bPendingAutoCameraFollow;
     default: return false;
     }
 }
@@ -1072,6 +1076,7 @@ void USettingsMenuWidget::ToggleSettingFromUI(ESettingsField Field)
     case ESettingsField::VSync: bPendingVSync = !bPendingVSync; break;
     case ESettingsField::Shadows: bPendingShadows = !bPendingShadows; break;
     case ESettingsField::TouchInterface: bPendingTouchInterface = !bPendingTouchInterface; break;
+    case ESettingsField::AutoCameraFollow: bPendingAutoCameraFollow = !bPendingAutoCameraFollow; break;
     default: return;
     }
     ApplyAndSaveSettingsFromUI();
@@ -1262,6 +1267,10 @@ void USettingsMenuWidget::BindFieldButton(ESettingsField Field, UButton* Button)
         Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleTouchInterfaceFromUI);
         Button->OnClicked.AddDynamic(this, &USettingsMenuWidget::CycleTouchInterfaceFromUI);
         break;
+    case ESettingsField::AutoCameraFollow:
+        Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleAutoCameraFollowFromUI);
+        Button->OnClicked.AddDynamic(this, &USettingsMenuWidget::CycleAutoCameraFollowFromUI);
+        break;
     case ESettingsField::FrameRateLimit:
         Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleFrameRateLimitFromUI);
         Button->OnClicked.AddDynamic(this, &USettingsMenuWidget::CycleFrameRateLimitFromUI);
@@ -1382,6 +1391,7 @@ void USettingsMenuWidget::UnbindFieldButton(ESettingsField Field, UButton* Butto
     case ESettingsField::VSync: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleVSyncFromUI); break;
     case ESettingsField::Shadows: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleShadowsFromUI); break;
     case ESettingsField::TouchInterface: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleTouchInterfaceFromUI); break;
+    case ESettingsField::AutoCameraFollow: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleAutoCameraFollowFromUI); break;
     case ESettingsField::FrameRateLimit: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleFrameRateLimitFromUI); break;
     case ESettingsField::ShadowDistanceMeters: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleShadowDistanceMetersFromUI); break;
     case ESettingsField::ShadowQuality: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleShadowQualityFromUI); break;
@@ -1497,6 +1507,7 @@ void USettingsMenuWidget::CopySettingsToPending(const UGameSettings* Settings)
     bPendingShadows = Settings->bEnableShadows;
     bPendingTouchInterface = Settings->bEnableTouchInterface;
     PendingTouchButtonScale = Settings->GetClampedTouchButtonScale();
+    bPendingAutoCameraFollow = Settings->bAutoFollowPlayerFacingCamera;
     PendingFrameRateLimit = FMath::Max(0, Settings->FrameRateLimit);
     PendingShadowQuality = FMath::Clamp(Settings->ShadowQuality, QualityMin, QualityMax);
     PendingShadowDistanceMeters = Settings->GetClampedShadowDistanceMeters();
@@ -1539,6 +1550,7 @@ void USettingsMenuWidget::ApplyPendingToSettings(UGameSettings* Settings) const
     Settings->bEnableShadows = bPendingShadows;
     Settings->bEnableTouchInterface = bPendingTouchInterface;
     Settings->TouchButtonScale = FMath::Clamp(PendingTouchButtonScale, 0.50f, 2.00f);
+    Settings->bAutoFollowPlayerFacingCamera = bPendingAutoCameraFollow;
     Settings->FrameRateLimit = FMath::Max(0, PendingFrameRateLimit);
     Settings->ShadowQuality = PendingShadowQuality;
     Settings->ShadowDistanceMeters = V3DShadowDistance::Normalize(PendingShadowDistanceMeters);
@@ -1722,6 +1734,7 @@ FText USettingsMenuWidget::GetSettingLabelText(ESettingsField Field) const
     case ESettingsField::Shadows: return FText::FromString(TEXT("Shadows"));
     case ESettingsField::TouchInterface: return FText::FromString(TEXT("Touch Interface"));
     case ESettingsField::TouchButtonScale: return FText::FromString(TEXT("Touch Button Size"));
+    case ESettingsField::AutoCameraFollow: return FText::FromString(TEXT("Auto Follow Camera"));
     case ESettingsField::ShadowQuality: return FText::FromString(TEXT("Shadow Quality"));
     case ESettingsField::ShadowDistanceMeters: return FText::FromString(TEXT("Shadow Distance"));
     case ESettingsField::TextureQuality: return FText::FromString(TEXT("Texture Quality"));
@@ -1804,6 +1817,7 @@ TArray<FText> USettingsMenuWidget::GetSettingOptionTexts(ESettingsField Field) c
     case ESettingsField::VSync:
     case ESettingsField::Shadows:
     case ESettingsField::TouchInterface:
+    case ESettingsField::AutoCameraFollow:
         Options.Add(GetBoolText(false));
         Options.Add(GetBoolText(true));
         break;
@@ -1923,6 +1937,7 @@ void USettingsMenuWidget::CyclePendingValue(ESettingsField Field, int32 Directio
     case ESettingsField::VSync: bPendingVSync = !bPendingVSync; break;
     case ESettingsField::Shadows: bPendingShadows = !bPendingShadows; break;
     case ESettingsField::TouchInterface: bPendingTouchInterface = !bPendingTouchInterface; break;
+    case ESettingsField::AutoCameraFollow: bPendingAutoCameraFollow = !bPendingAutoCameraFollow; break;
     case ESettingsField::ShadowDistanceMeters:
         {
             int32 Step = V3DShadowDistance::Normalize(PendingShadowDistanceMeters) / V3DShadowDistance::Step;
@@ -2016,6 +2031,7 @@ FText USettingsMenuWidget::GetFieldValueTextFromPending(ESettingsField Field) co
     case ESettingsField::VSync: return GetBoolText(bPendingVSync);
     case ESettingsField::Shadows: return GetBoolText(bPendingShadows);
     case ESettingsField::TouchInterface: return GetBoolText(bPendingTouchInterface);
+    case ESettingsField::AutoCameraFollow: return GetBoolText(bPendingAutoCameraFollow);
     case ESettingsField::FrameRateLimit:
         return PendingFrameRateLimit <= 0
             ? FText::FromString(TEXT("Unlimited"))
@@ -2104,6 +2120,7 @@ void USettingsMenuWidget::CycleDarkModeFromUI() { CycleSettingValueFromUI(ESetti
 void USettingsMenuWidget::CycleVSyncFromUI() { CycleSettingValueFromUI(ESettingsField::VSync); }
 void USettingsMenuWidget::CycleShadowsFromUI() { CycleSettingValueFromUI(ESettingsField::Shadows); }
 void USettingsMenuWidget::CycleTouchInterfaceFromUI() { CycleSettingValueFromUI(ESettingsField::TouchInterface); }
+void USettingsMenuWidget::CycleAutoCameraFollowFromUI() { CycleSettingValueFromUI(ESettingsField::AutoCameraFollow); }
 void USettingsMenuWidget::CycleFrameRateLimitFromUI() { CycleSettingValueFromUI(ESettingsField::FrameRateLimit); }
 void USettingsMenuWidget::CycleShadowDistanceMetersFromUI() { CycleSettingValueFromUI(ESettingsField::ShadowDistanceMeters); }
 void USettingsMenuWidget::CycleShadowQualityFromUI() { CycleSettingValueFromUI(ESettingsField::ShadowQuality); }
