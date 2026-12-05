@@ -574,6 +574,7 @@ bool AWeaponActor::LoadWeaponMesh(const FResolvedRuntimeModel& Model)
         MeshComponent->SetMobility(EComponentMobility::Movable);
         MeshComponent->SetupAttachment(Root);
         MeshComponent->SetStaticMesh(Mesh);
+    MeshComponent->SetReceivesDecals(false);
         if (auto* Surfaces = UWorldSurfaceSubsystem::Get(this)) Surfaces->ApplyToMesh(MeshComponent);
         MeshComponent->SetRelativeTransform(Node.Transform);
         MeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -600,6 +601,7 @@ bool AWeaponActor::CreateDefaultBoxMesh()
     MeshComponent->SetMobility(EComponentMobility::Movable);
     MeshComponent->SetupAttachment(Root);
     MeshComponent->SetStaticMesh(DefaultWeaponMesh);
+    MeshComponent->SetReceivesDecals(false);
     if (auto* Surfaces = UWorldSurfaceSubsystem::Get(this)) Surfaces->ApplyToMesh(MeshComponent);
     MeshComponent->SetRelativeLocation(FVector(DefaultWeaponVisualLengthCm * 0.5f, 0.0f, 0.0f));
     MeshComponent->SetRelativeScale3D(FVector(
@@ -727,9 +729,13 @@ void AWeaponActor::Fire(AController* InstigatorController)
 
     if (UPrimitiveComponent* HitComponent = Hit.GetComponent())
     {
-        if (HitComponent->IsSimulatingPhysics())
+        if (HitComponent->IsSimulatingPhysics() && FMath::IsFinite(Config.ImpactImpulse) && Config.ImpactImpulse > 0.0f)
         {
-            HitComponent->AddImpulseAtLocation(ShotDirection * Config.ImpactImpulse, Hit.ImpactPoint, Hit.BoneName);
+            const FVector SafeImpulse = (ShotDirection.GetSafeNormal() * Config.ImpactImpulse).GetClampedToMaxSize(2.5e6);
+            if (!SafeImpulse.ContainsNaN() && !Hit.ImpactPoint.ContainsNaN() && !SafeImpulse.IsNearlyZero())
+            {
+                HitComponent->AddImpulseAtLocation(SafeImpulse, Hit.ImpactPoint, Hit.BoneName);
+            }
         }
     }
 }

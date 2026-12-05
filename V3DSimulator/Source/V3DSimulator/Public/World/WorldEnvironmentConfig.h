@@ -10,7 +10,9 @@ struct V3DSIMULATOR_API FV3DWorldAudioSettings
     GENERATED_BODY()
     TOptional<bool> DefaultFootstepLoop, WaterLoop, UnderwaterLoop, EnvironmentMusicLoop;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Audio") bool bGlobalAcoustics = false;
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Audio") bool bEnvironmentMusic = true;
+    // Python strips the boolean 'b' prefix. Keep the serialized C++/Blueprint property name,
+    // while separating the enabled switch from the EnvironmentMusic sound-reference string.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Audio", meta=(ScriptName="environment_music_enabled")) bool bEnvironmentMusic = true;
     /** Enable smooth crossfade when transitioning ambient/environment audio between biomes. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Audio") bool bBiomeAudioCrossfade = true;
     /** Crossfade duration in seconds when transitioning biome ambient audio. */

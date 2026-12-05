@@ -95,22 +95,30 @@ bool URailTrackSubsystem::ExtractCenterlineFromMesh(
     OutPoints.Reset();
     OutClosedLoop = false;
 
-    if (!IsValid(Mesh)) return false;
+    if (!IsValid(Mesh) || WorldTransform.ContainsNaN()) return false;
     const FStaticMeshRenderData* RenderData = Mesh->GetRenderData();
     if (!RenderData || RenderData->LODResources.IsEmpty()) return false;
 
     const FStaticMeshLODResources& LOD0 = RenderData->LODResources[0];
     const FPositionVertexBuffer& PosBuf = LOD0.VertexBuffers.PositionVertexBuffer;
     const uint32 NumVerts = PosBuf.GetNumVertices();
-    if (NumVerts < 2) return false;
+    // Render buffers retain their vertex count after optional CPU storage is discarded.
+    // RAIL imports opt into CPU access; other meshes are rejected without dereferencing it.
+    if (NumVerts < 2 || !PosBuf.GetAllowCPUAccess() || !PosBuf.GetVertexData()) return false;
 
     // 1. Transform vertices to world space & compute bounds
     TArray<FVector> WorldVerts;
-    WorldVerts.Reserve(NumVerts);
+    // Reserve only the samples actually visited. Reserving the original vertex count could
+    // allocate hundreds of MB even though the extractor only needs about 65K samples. Round
+    // stride upward so a 131071-vertex mesh cannot silently double the intended work limit.
+    constexpr uint32 MaxVertexSamples = 65536;
+    const uint32 Stride = 1u + (NumVerts - 1u) / MaxVertexSamples;
+    const uint32 SampleCount = 1u + (NumVerts - 1u) / Stride;
+    WorldVerts.Reserve(static_cast<int32>(SampleCount));
     FBox Bounds(ForceInit);
-    const uint32 Stride = NumVerts > 65536 ? (NumVerts / 65536) : 1;
-    for (uint32 I = 0; I < NumVerts; I += Stride)
+    for (uint32 SampleIndex = 0; SampleIndex < SampleCount; ++SampleIndex)
     {
+        const uint32 I = SampleIndex * Stride; // Last sampled index is strictly below NumVerts.
         const FVector WPos = WorldTransform.TransformPosition(FVector(PosBuf.VertexPosition(I)));
         if (!WPos.ContainsNaN())
         {

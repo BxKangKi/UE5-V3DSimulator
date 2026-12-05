@@ -171,6 +171,10 @@ public:
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Actors")
     TSoftClassPtr<AActor> RainWeatherActorClass;
 
+    /** Deferred decal parent or instance for wet ground, puddles and settled snow. */
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="Weather")
+    TSoftObjectPtr<UMaterialInterface> WeatherSurfaceDecalMaterial;
+
     // Only screen classes are configurable assets. Reusable buttons/settings rows are native
     // components, so opening a menu never synchronously loads separate component Blueprints.
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category="UI")

@@ -1743,7 +1743,7 @@ UMaterialInterface* UWorldBakedModelAsset::CreateMaterial(
         const auto Selection = WorldBakedModelAssetPrivate::GetMaterialSelection(Baked, Config);
         OutError = V3DTerrain::IsPaletteMaterial(Baked)
             ? TEXT("TerrainMaterial is unavailable or Two Sided is enabled. Assign a single-sided terrain parent.")
-            : FString::Printf(TEXT("Material '%s': %s and generated Opaque (Masked) fallback unavailable. Open the updated editor once to generate /Game/V3DGenerated/Materials, then cook those assets."),
+            : FString::Printf(TEXT("Material '%s': %s and Opaque (Masked) fallback unavailable. Verify the authored MI_Opaque/MI_Opaque_TwoSided assets and cooked glTFRuntime Masked materials."),
                 *Baked.Name, FV3DMaterialAssetReferences::SlotName(Selection.Slot));
         return nullptr;
     }

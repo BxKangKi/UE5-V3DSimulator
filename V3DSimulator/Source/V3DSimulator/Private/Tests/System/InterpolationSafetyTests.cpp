@@ -70,6 +70,21 @@ bool FInterpolationReentrantMutationTest::RunTest(const FString& Parameters)
     Interpolator->UpdateFromGameUpdate(1.0f / 60.0f);
     TestFalse(TEXT("Destroyed component was unregistered"), Doomed->IsRegistered());
     Doomed->TransformUpdated.Remove(DestroyHandle);
+
+    // A previous work item can unregister a later one without destroying the UObject.
+    // Its calculated location/scale must be discarded before any setter is called.
+    USceneComponent* Trigger = MakeComponent();
+    USceneComponent* Unregistered = MakeComponent();
+    const FDelegateHandle UnregisterHandle = Trigger->TransformUpdated.AddLambda(
+        [Unregistered](USceneComponent*, EUpdateTransformFlags, ETeleportType)
+        { Unregistered->UnregisterComponent(); });
+    Interpolator->SubmitTransform(Trigger, FirstTarget, 0, 0, true);
+    Interpolator->SubmitTransform(Unregistered, SecondTarget, 0, 0, true);
+    Interpolator->UpdateFromGameUpdate(1.0f / 60.0f);
+    TestFalse(TEXT("Earlier callback unregistered later component"), Unregistered->IsRegistered());
+    TestTrue(TEXT("Unregistered component did not receive stale position"), Unregistered->GetComponentLocation().IsNearlyZero());
+    TestTrue(TEXT("Unregistered component did not receive stale scale"), Unregistered->GetComponentScale().Equals(FVector::OneVector));
+    Trigger->TransformUpdated.Remove(UnregisterHandle);
     Interpolator->Deinitialize();
     World->DestroyWorld(false);
     return true;

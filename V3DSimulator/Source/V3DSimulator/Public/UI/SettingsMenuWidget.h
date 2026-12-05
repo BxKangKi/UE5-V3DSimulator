@@ -332,6 +332,9 @@ public:
     void CycleHeightFogFromUI();
     UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
     void CycleCloudFromUI();
+
+    UFUNCTION()
+    void CycleSkyboxCloudFromUI();
     UFUNCTION(BlueprintCallable, Category="Settings|Cycle")
     void CycleDarkModeFromUI();
     UFUNCTION()
@@ -483,6 +486,7 @@ private:
     float PendingAutoExposureMaxEV = 13.0f;
     bool bPendingRayTracing = true;
     bool bPendingHeightFog = true;
+    bool bPendingSkyboxCloud = true;
     bool bPendingCloud = true;
     bool bPendingDarkMode = false;
     bool bPendingVSync = false;

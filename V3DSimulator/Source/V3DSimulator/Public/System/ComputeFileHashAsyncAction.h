@@ -32,11 +32,13 @@ public:
 
     // Asynchronous execution override.
     virtual void Activate() override;
+    virtual void BeginDestroy() override;
 
 private:
     FString TargetFilePath;
 
-    void Complete(const FString& Result);
+    void Complete(const FString& Result, bool bPublishResult = true);
+    TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> HashCancellation;
     bool bActivated = false;
     bool bCompleted = false;
 

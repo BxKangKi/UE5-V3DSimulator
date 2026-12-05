@@ -93,6 +93,7 @@ private:
     friend class FV3DSceneCellAdmissionTest;
     friend class FV3DSceneFailureDiagnosticTest;
     friend class FV3DSceneMeshFallbackTest;
+    friend class FV3DSceneWaterReentrancyTest;
 
     UPROPERTY()
     TObjectPtr<UObject> WorldContextObject;
@@ -124,6 +125,8 @@ private:
     TArray<FName> PendingLoadNodes;
     UPROPERTY()
     TArray<FName> PendingUnloadNodes;
+    // Built once by the planning worker; names are retired as unload slices consume them.
+    TSet<FName> PendingUnloadNodeSet;
     UPROPERTY()
     TArray<FName> PendingLoadWaterNodes;
     UPROPERTY()
@@ -140,6 +143,8 @@ private:
     bool bAbortRequested = false;
     bool bStaticMeshLoadInFlight = false;
     bool bWaitingForMeshCallback = false;
+    double TreeWaitStartedAt = 0.0;
+    bool bForcedTreeBuild = false;
     bool bPreparationInFlight = false;
     uint32 PreparationSerial = 0;
     TSharedPtr<FThreadSafeCounter, ESPMode::ThreadSafe> PreparationCancellation;
@@ -202,18 +207,18 @@ private:
     void ResetLoadState();
     void FailGroup(const TCHAR* Stage, const FString& Reason, FName Node = NAME_None,
         FName Mesh = NAME_None, bool bPayloadUnavailable = false);
-    void LoadStaticMeshAsync(const FName &Name);
-    void AddTransform(const FName &Name);
-    void ProcessUnloadNode(const FName &Name);
-    bool ProcessLoadNode(const FName &Name);
+    void LoadStaticMeshAsync(FName Name);
+    void AddTransform(FName Name);
+    void ProcessUnloadNode(FName Name);
+    bool ProcessLoadNode(FName Name);
     void RefreshRenderRangeSnapshot();
     bool IsNodeWithinCurrentRenderRange(const FName& Name) const;
     bool IsWaterWithinCurrentRenderRange(const FWaterStreamNodeData& Water) const;
-    void ProcessUnloadWaterNode(const FName &Name);
-    void ProcessLoadWaterNode(const FName &Name);
+    void ProcessUnloadWaterNode(FName Name);
+    void ProcessLoadWaterNode(FName Name);
 
-    void SpawnStreamComponents(const FName &NodeName, const FModelNodeData &NodeInfo, const FMeshData &Data);
-    void DestroyStreamComponents(const FName &NodeName);
+    void SpawnStreamComponents(FName NodeName, const FModelNodeData &NodeInfo, const FMeshData &Data);
+    void DestroyStreamComponents(FName NodeName);
     void BroadcastProgress();
     void ReleaseActionReferences();
 };

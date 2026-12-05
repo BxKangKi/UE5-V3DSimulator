@@ -19,6 +19,27 @@ class UPhysicsAsset;
 class USkeletalMesh;
 class USkeleton;
 
+/** Per-character continuous state for Euphoria-style active ragdoll bracing and relaxation. */
+struct FEuphoriaRagdollState
+{
+    float ActiveTime = 0.0f;
+    float MotionPhase = 0.0f;
+    float SmoothedAirborneAlpha = 0.0f;
+    float SmoothedGroundDragScale = 0.35f;
+    float SmoothedVitality = 1.0f;
+    bool bInitialized = false;
+
+    void Reset()
+    {
+        ActiveTime = 0.0f;
+        MotionPhase = 0.0f;
+        SmoothedAirborneAlpha = 0.0f;
+        SmoothedGroundDragScale = 0.35f;
+        SmoothedVitality = 1.0f;
+        bInitialized = false;
+    }
+};
+
 UCLASS()
 class V3DSIMULATOR_API UCharacterFunctionLibrary : public UBlueprintFunctionLibrary
 {
@@ -26,6 +47,8 @@ class V3DSIMULATOR_API UCharacterFunctionLibrary : public UBlueprintFunctionLibr
 
 public:
     static void BlendRagdoll(USkeletalMeshComponent &Mesh, const float Weight, const float Threshold = 0.0f);
+    /** Drives Euphoria-style active ragdoll muscle tone, head stabilization, and fall-bracing reflexes. */
+    static void UpdateEuphoriaActiveRagdoll(USkeletalMeshComponent &Mesh, const FVector &GravityUp, float VitalityAlpha, float DeltaSeconds, FEuphoriaRagdollState* InOutState = nullptr);
     static void PrepareHairForRagdoll(USkeletalMeshComponent &Mesh, const FVector &LinearVelocity);
     /** Validate the current physics pose before changing movement/collision state. Game-thread only. */
     static bool ValidateRagdollActivation(USkeletalMeshComponent& Mesh, FString& OutReason);
@@ -43,6 +66,8 @@ public:
     static void SetupAllBodiesBelowCollidersAndConstraints(UPhysicsAsset *PhysicsAsset,
                                                            const USkeletalMesh *MeshAsset,
                                                            const FName &RootBoneName);
+    /** Removes all Chaos hair bodies and constraints from a runtime PhysicsAsset so hair stays 100% animation-driven (including during full ragdoll). */
+    static void RemoveHairPhysicsBodiesAndConstraints(UPhysicsAsset *PhysicsAsset, const USkeletalMesh *MeshAsset);
     static FVector GetBoneLocation(const USkeletalMeshComponent &SkeletalMesh, const FName &BoneName);
     static FRotator GetBoneRotation(const USkeletalMeshComponent &SkeletalMesh, const FName &BoneName);
 

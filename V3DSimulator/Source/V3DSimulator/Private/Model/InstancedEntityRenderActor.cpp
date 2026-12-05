@@ -62,6 +62,8 @@ UInstancedStaticMeshComponent* AInstancedEntityRenderActor::FindOrCreateMeshComp
     {
         return nullptr;
     }
+    // These instances are visible world surfaces, including imported ground and roofs.
+    Component->SetReceivesDecals(true);
 
     AddInstanceComponent(Component);
     Component->SetupAttachment(Root);
@@ -69,6 +71,10 @@ UInstancedStaticMeshComponent* AInstancedEntityRenderActor::FindOrCreateMeshComp
     Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     Component->SetGenerateOverlapEvents(false);
     Component->SetCanEverAffectNavigation(false);
+    // Moving dynamic instances must never occlude themselves or get clipped by stale spawn bounds.
+    Component->bUseAsOccluder = false;
+    Component->bAllowCullDistanceVolume = false;
+    Component->SetBoundsScale(2.0f);
     V3DMeshRendering::ConfigureWorldMesh(Component);
     Component->SetStaticMesh(Mesh);
     if (UWorldSurfaceSubsystem* Surfaces = UWorldSurfaceSubsystem::Get(this))
@@ -146,6 +152,8 @@ int32 AInstancedEntityRenderActor::AddMeshInstance(
         }
         Transforms.Add(WorldTransform);
         ActiveSlots.Add(true);
+        Component->UpdateBounds();
+        Component->MarkRenderTransformDirty();
     }
 
     ActiveInstanceCounts.FindOrAdd(MeshKey) += 1;
@@ -294,6 +302,10 @@ void AInstancedEntityRenderActor::FlushDirtyTransforms()
             true,
             true,
             false);
+        // Recompute ISM world bounds so moving dynamic objects never frustum-cull / pop out
+        // when traveling away from their initial spawn location.
+        Component->UpdateBounds();
+        Component->MarkRenderTransformDirty();
     }
 
     DirtyMeshKeys.Reset();

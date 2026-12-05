@@ -10,6 +10,7 @@
 
 #include "System/ComputeFileHashAsyncAction.h"
 #include "HAL/PlatformFileManager.h"
+#include "Engine/World.h"
 #include "Misc/SecureHash.h"
 #include "System/SafeFileIO.h"
 
@@ -42,97 +43,73 @@ void UComputeFileHashAsyncAction::Activate()
         return;
     }
     RegisterWithGameInstance(WorldContextObject.Get());
-    const FString FilePath = TargetFilePath;
     TWeakObjectPtr<UComputeFileHashAsyncAction> WeakThis(this);
+    const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe> Cancellation =
+        MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
+    HashCancellation = Cancellation;
 
-    // Only immutable path data crosses to the worker. The UObject is touched again solely from
-    // the game-thread completion callback, so world teardown cannot produce a use-after-free.
-    const bool bWorkerQueued = FSafeFileIO::RunTrackedWorker([WeakThis, FilePath]()
+    // Only the path and a native cancellation token are used by the worker. In particular,
+    // checking a UObject's weak validity from this thread would race with world/GC teardown.
+    const bool bWorkerQueued = FSafeFileIO::RunTrackedWorker(
+        [WeakThis, Cancellation, FilePath = MoveTemp(TargetFilePath)]()
     {
-        IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
-        TUniquePtr<IFileHandle> FileHandle(PlatformFile.OpenRead(*FilePath));
-        if (!FileHandle.IsValid())
+        const auto ShouldCancel = [&Cancellation]()
         {
-            if (!FSafeFileIO::DispatchTrackedGameThread([WeakThis, FilePath]()
+            return Cancellation->Load() || FSafeFileIO::IsShuttingDown();
+        };
+        const auto Compute = [&FilePath, &ShouldCancel]() -> FString
+        {
+            if (ShouldCancel()) return FString();
+            IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+            TUniquePtr<IFileHandle> FileHandle(PlatformFile.OpenRead(*FilePath));
+            if (!FileHandle.IsValid()) return TEXT("File Not Found");
+
+            const int64 TotalSize = FileHandle->Size();
+            if (TotalSize < 0) return TEXT("Read Error");
+
+            // Allocate after checking the size, and retain at most 256 KiB regardless of file
+            // size. Empty/small files no longer reserve a full buffer. RAII closes the handle
+            // and frees these bytes BEFORE the game-thread completion is queued.
+            constexpr int32 BufferSize = 256 * 1024;
+            TArray<uint8> Buffer;
+            Buffer.SetNumUninitialized(static_cast<int32>(FMath::Min<int64>(BufferSize, TotalSize)));
+            FSHA1 Sha;
+            int64 ReadBytes = 0;
+            while (ReadBytes < TotalSize)
             {
-                if (UComputeFileHashAsyncAction* StrongThis = WeakThis.Get())
-                {
-                    UE_LOG(LogTemp, Warning, TEXT("Cannot hash missing file: %s"), *FilePath);
-                    StrongThis->Complete(TEXT("File Not Found"));
-                }
-            }))
-            {
-                // Shutdown suppresses late delegate broadcasts and owns UObject teardown.
-                return;
+                // Shutdown must not wait for a multi-gigabyte hash to finish. Check between
+                // bounded reads; an already-blocked operating-system read cannot be cancelled.
+                if (ShouldCancel()) return FString();
+                const int32 ToRead = static_cast<int32>(
+                    FMath::Min<int64>(BufferSize, TotalSize - ReadBytes));
+                if (!FileHandle->Read(Buffer.GetData(), ToRead)) return TEXT("Read Error");
+                Sha.Update(Buffer.GetData(), ToRead);
+                ReadBytes += ToRead;
             }
-            return;
-        }
+            if (ShouldCancel()) return FString();
+            Sha.Final();
+            uint8 Hash[20];
+            Sha.GetHash(Hash);
+            return BytesToHex(Hash, UE_ARRAY_COUNT(Hash));
+        };
 
-        // A reusable 256 KiB buffer keeps memory bounded even for large external assets.
-        constexpr int32 BufferSize = 256 * 1024;
-        TArray<uint8> Buffer;
-        Buffer.SetNumUninitialized(BufferSize);
-
-        FSHA1 Sha;
-        const int64 TotalSize = FileHandle->Size();
-        if (TotalSize < 0)
+        FString Result = Compute();
+        // Accepted work always reaches terminal cleanup, even if shutdown begins while it is
+        // queued. The callback only drops ownership in that case; it never broadcasts or starts
+        // new rendering/UObject work during the module's drain.
+        FSafeFileIO::DispatchTrackedGameThread(
+            [WeakThis, Cancellation, Result = MoveTemp(Result)]()
         {
-            if (!FSafeFileIO::DispatchTrackedGameThread([WeakThis, FilePath]()
+            if (UComputeFileHashAsyncAction* Self = WeakThis.Get())
             {
-                if (UComputeFileHashAsyncAction* StrongThis = WeakThis.Get())
-                {
-                    UE_LOG(LogTemp, Warning, TEXT("Cannot determine file size for hashing: %s"), *FilePath);
-                    StrongThis->Complete(TEXT("Read Error"));
-                }
-            }))
-            {
-                return;
+                UObject* Context = Self->WorldContextObject.Get();
+                UWorld* World = Context ? Context->GetWorld() : nullptr;
+                const bool bPublishResult = !Cancellation->Load() && !FSafeFileIO::IsShuttingDown()
+                    && IsValid(Context) && (!World || !World->bIsTearingDown);
+                Self->Complete(Result, bPublishResult);
             }
-            return;
-        }
-
-        int64 ReadBytes = 0;
-
-        while (ReadBytes < TotalSize)
-        {
-            const int32 ToRead = static_cast<int32>(
-                FMath::Min<int64>(BufferSize, TotalSize - ReadBytes));
-            if (!FileHandle->Read(Buffer.GetData(), ToRead))
-            {
-                if (!FSafeFileIO::DispatchTrackedGameThread([WeakThis, FilePath]()
-                {
-                    if (UComputeFileHashAsyncAction* StrongThis = WeakThis.Get())
-                    {
-                        UE_LOG(LogTemp, Warning, TEXT("Failed while hashing file: %s"), *FilePath);
-                        StrongThis->Complete(TEXT("Read Error"));
-                    }
-                }))
-                {
-                    return;
-                }
-                return;
-            }
-            Sha.Update(Buffer.GetData(), ToRead);
-            ReadBytes += ToRead;
-        }
-
-        Sha.Final();
-        uint8 Hash[20];
-        Sha.GetHash(Hash);
-        FString HashString = BytesToHex(Hash, UE_ARRAY_COUNT(Hash));
-
-        if (!FSafeFileIO::DispatchTrackedGameThread(
-            [WeakThis, HashString = MoveTemp(HashString)]()
-        {
-            if (UComputeFileHashAsyncAction* StrongThis = WeakThis.Get())
-            {
-                StrongThis->Complete(HashString);
-            }
-        }))
-        {
-            return;
-        }
-    });
+        }, true);
+    }, true);
 
     if (!bWorkerQueued)
     {
@@ -141,13 +118,24 @@ void UComputeFileHashAsyncAction::Activate()
     }
 }
 
-void UComputeFileHashAsyncAction::Complete(const FString& Result)
+void UComputeFileHashAsyncAction::Complete(const FString& Result, const bool bPublishResult)
 {
     if (bCompleted) return;
     // Latch before broadcasting: a Blueprint callback may call Activate again.
     bCompleted = true;
-    OnCompleted.Broadcast(Result);
+    if (HashCancellation.IsValid()) HashCancellation->Store(true);
+    HashCancellation.Reset();
+    if (bPublishResult) OnCompleted.Broadcast(Result);
     OnCompleted.Clear();
     WorldContextObject.Reset();
     SetReadyToDestroy();
+}
+
+void UComputeFileHashAsyncAction::BeginDestroy()
+{
+    // The token has an independent lifetime: the worker can observe cancellation after this
+    // UObject has been collected without dereferencing the object or its weak context.
+    if (HashCancellation.IsValid()) HashCancellation->Store(true);
+    HashCancellation.Reset();
+    Super::BeginDestroy();
 }

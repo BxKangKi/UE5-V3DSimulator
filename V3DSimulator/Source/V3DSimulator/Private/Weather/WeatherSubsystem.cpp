@@ -14,30 +14,70 @@
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Misc/ScopeExit.h"
 #include "Weather/WeatherEffectInterface.h"
+#include "Weather/WeatherRuntimeActor.h"
+#include "Weather/WeatherSurfaceComponent.h"
+#include "Components/BoxComponent.h"
+#include "World/WaterActor.h"
+#include "World/WaterQuerySubsystem.h"
+#include "System/V3DStreamingPolicy.h"
+#include "Materials/MaterialInterface.h"
 #include "World/WorldData.h"
 
 namespace
 {
     constexpr float MinWeatherTickIntervalSeconds = 0.05f;
     constexpr float MaxWeatherTickIntervalSeconds = 3600.0f;
+
+    void SyncLocalWaterBoundsToWeather(UWorld* World, AWeatherRuntimeActor* Native)
+    {
+        if (!IsValid(World) || !IsValid(Native)) return;
+        TArray<FWeatherWaterBox> Boxes;
+        if (UWaterQuerySubsystem* WaterQuery = UWaterQuerySubsystem::Get(World))
+        {
+            TArray<AWaterActor*> WaterActors;
+            WaterQuery->GetRegisteredWaterActors(WaterActors);
+            Boxes.Reserve(WaterActors.Num());
+            for (AWaterActor* Water : WaterActors)
+            {
+                if (!IsValid(Water) || Water->IsGlobalOcean()) continue;
+                const UBoxComponent* BoxComp = Water->GetWaterCollisionBox();
+                if (!IsValid(BoxComp)) continue;
+                const FTransform CompToWorld = BoxComp->GetComponentTransform();
+                const FBox WorldBox = BoxComp->Bounds.GetBox();
+                if (!WorldBox.IsValid) continue;
+                FWeatherWaterBox Entry;
+                Entry.LocalToWorld = CompToWorld;
+                Entry.WorldToLocal = CompToWorld.Inverse();
+                Entry.HalfExtent = BoxComp->GetUnscaledBoxExtent();
+                Entry.Center = WorldBox.GetCenter();
+                Entry.TopZ = WorldBox.Max.Z;
+                Boxes.Add(Entry);
+            }
+        }
+        Native->SetWaterBounds(Boxes);
+    }
 }
 
 void UWeatherSubsystem::Deinitialize()
 {
-    StopWeather();
+    ShutdownWeather();
     WeatherActorClass = nullptr;
+    SurfaceMaterial = nullptr;
     WorldData = nullptr;
     WeatherCamera.Reset();
     Super::Deinitialize();
 }
 
-void UWeatherSubsystem::ConfigureWeatherActorClass(TSubclassOf<AActor> InWeatherActorClass)
+void UWeatherSubsystem::ConfigureWeatherAssets(TSubclassOf<AActor> InWeatherActorClass, UMaterialInterface* InSurfaceMaterial)
 {
     check(IsInGameThread());
 
+    SurfaceMaterial = InSurfaceMaterial;
     if (WeatherActorClass == InWeatherActorClass)
     {
+        if (auto* Native = Cast<AWeatherRuntimeActor>(ActiveWeatherActor.Get())) Native->SetSurfaceMaterial(SurfaceMaterial);
         return;
     }
 
@@ -121,12 +161,21 @@ void UWeatherSubsystem::StopWeather()
         World->GetTimerManager().ClearTimer(WeatherTickHandle);
     }
 
-    DestroyEffectActor();
+    // Publish the stopped state before Blueprint notifications. A notification may re-enter
+    // the subsystem, and must not see an enabled owner pointing at the actor being destroyed.
     bWeatherSystemEnabled = false;
     bCommandOverrideActive = false;
     CurrentPreset = TEXT("clear");
     RemainingWeatherTicks = 0;
     WorldData = nullptr;
+    ApplyEffectActorState();
+}
+
+void UWeatherSubsystem::ShutdownWeather()
+{
+    // The scene and its receivers are being discarded. Drop its transient resources now.
+    StopWeather();
+    DestroyEffectActor();
 }
 
 void UWeatherSubsystem::RestartTickTimer()
@@ -180,7 +229,7 @@ void UWeatherSubsystem::WeatherTick()
         {
             bWeatherSystemEnabled = false;
             CurrentPreset = TEXT("clear");
-            DestroyEffectActor();
+            ApplyEffectActorState();
             if (UWorld* World = GetWorld())
             {
                 World->GetTimerManager().ClearTimer(WeatherTickHandle);
@@ -235,38 +284,87 @@ void UWeatherSubsystem::ChooseNextAutomaticWeather()
 void UWeatherSubsystem::ApplyEffectActorState()
 {
     check(IsInGameThread());
+    if (bApplyingEffectActorState)
+    {
+        bPendingEffectActorState = true;
+        return;
+    }
+    bApplyingEffectActorState = true;
+    ON_SCOPE_EXIT
+    {
+        bApplyingEffectActorState = false;
+        if (bPendingEffectActorState)
+        {
+            bPendingEffectActorState = false;
+            if (UWorld* PendingWorld = GetWorld(); IsValid(PendingWorld) && !PendingWorld->bIsTearingDown)
+            {
+                // CreateUObject is weak: queued publication cannot keep a subsystem alive.
+                PendingWorld->GetTimerManager().SetTimerForNextTick(
+                    FTimerDelegate::CreateUObject(this, &UWeatherSubsystem::ApplyEffectActorState));
+            }
+        }
+    };
 
     const bool bNeedsEffectActor = bWeatherSystemEnabled && CurrentPreset != TEXT("clear");
     if (!bNeedsEffectActor)
     {
+        if (auto* Native = Cast<AWeatherRuntimeActor>(ActiveWeatherActor.Get()); Native && Native->HasSurfaceDeposits())
+        {
+            Native->ConfigureWeather(TEXT("clear"), 0.f, WeatherCamera.Get());
+            StartCameraFollowTicker();
+            return;
+        }
         DestroyEffectActor();
         return;
     }
 
     UWorld* World = GetWorld();
-    if (!World || !WeatherActorClass)
+    if (!IsValid(World) || World->bIsTearingDown)
     {
         return;
     }
 
+    // Weather can start before the registry finishes loading, or with an old
+    // soft path. The native actor owns the same working decal and precipitation.
+    UClass* EffectClass = WeatherActorClass.Get();
+    if (!IsValid(EffectClass) || EffectClass->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+        EffectClass = AWeatherRuntimeActor::StaticClass();
     AActor* EffectActor = ActiveWeatherActor.Get();
-    if (!IsValid(EffectActor) || EffectActor->GetClass() != WeatherActorClass.Get())
+    if (!IsValid(EffectActor) || EffectActor->GetClass() != EffectClass)
     {
         DestroyEffectActor();
+        if (bPendingEffectActorState || !bWeatherSystemEnabled) return;
 
         FActorSpawnParameters Params;
         Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
         Params.ObjectFlags |= RF_Transient;
-        EffectActor = World->SpawnActor<AActor>(WeatherActorClass, FTransform::Identity, Params);
-        // for fix the capture direction.
-        EffectActor->SetActorRotation(FRotator(90.0f, 0.0f, 0.0f));
+        if (World->GetNetMode() == NM_DedicatedServer) return;
+        EffectActor = World->SpawnActor<AActor>(EffectClass, FTransform::Identity, Params);
+        // Spawn can fail or a Blueprint can destroy itself in BeginPlay. Never dereference
+        // its result before validation, even when collision handling is AlwaysSpawn.
+        if (!IsValid(EffectActor) || EffectActor->IsActorBeingDestroyed()) return;
+        if (bPendingEffectActorState || !bWeatherSystemEnabled)
+        {
+            EffectActor->Destroy();
+            return;
+        }
         ActiveWeatherActor = EffectActor;
+        // Existing Blueprint emitters use this parent rotation. The native sprite
+        // batch and surface projection have absolute world-space rotations.
+        EffectActor->SetActorRotation(FRotator(90.0f, 0.0f, 0.0f));
     }
 
-    if (!IsValid(EffectActor))
+    if (!IsValid(EffectActor) || EffectActor->IsActorBeingDestroyed())
     {
         return;
     }
+    const auto IsCurrentActor = [this, EffectActor]()
+    {
+        return ActiveWeatherActor.Get() == EffectActor && IsValid(EffectActor)
+            && !EffectActor->IsActorBeingDestroyed() && bWeatherSystemEnabled
+            && !bPendingEffectActorState;
+    };
+    if (!IsCurrentActor()) return;
 
     USceneComponent* Camera = WeatherCamera.Get();
 
@@ -275,22 +373,37 @@ void UWeatherSubsystem::ApplyEffectActorState()
     // unwanted camera rotation/scale.  Keep it detached and copy only the camera's world
     // position instead.  The per-frame ticker below continues to follow camera movement.
     EffectActor->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
+    if (!IsCurrentActor()) return;
     if (IsValid(Camera))
     {
         EffectActor->SetActorLocation(Camera->GetComponentLocation(), false, nullptr, ETeleportType::TeleportPhysics);
+        if (!IsCurrentActor()) return;
+    }
+    if (auto* Native = Cast<AWeatherRuntimeActor>(EffectActor))
+    {
+        Native->SetSurfaceMaterial(SurfaceMaterial);
+        Native->SetRenderRadius(float(V3DStreamingPolicy::GetMaxRenderDistanceCm(this)));
+        SyncLocalWaterBoundsToWeather(World, Native);
+        Native->ConfigureWeather(CurrentPreset, CurrentIntensity, Camera);
     }
     StartCameraFollowTicker();
 
     if (EffectActor->GetClass()->ImplementsInterface(UWeatherEffectInterface::StaticClass()))
     {
+        // Interface events execute arbitrary Blueprint code. Re-resolve identity after every
+        // event: a callback can stop weather, change class, travel, or destroy its receiver.
         IWeatherEffectInterface::Execute_SetWeatherCamera(EffectActor, Camera);
+        if (!IsCurrentActor()) return;
         IWeatherEffectInterface::Execute_SetWeatherPreset(EffectActor, CurrentPreset);
+        if (!IsCurrentActor()) return;
         IWeatherEffectInterface::Execute_SetWeatherIntensity(EffectActor, CurrentIntensity);
+        if (!IsCurrentActor()) return;
         IWeatherEffectInterface::Execute_SetWeatherActive(EffectActor, true);
+        if (!IsCurrentActor()) return;
     }
 
     EffectActor->SetActorHiddenInGame(false);
-    EffectActor->SetActorTickEnabled(true);
+    if (IsCurrentActor()) EffectActor->SetActorTickEnabled(true);
 }
 
 void UWeatherSubsystem::StartCameraFollowTicker()
@@ -334,6 +447,18 @@ bool UWeatherSubsystem::TickWeatherActorFollow(float DeltaTime)
         return false;
     }
 
+    if (auto* Native = Cast<AWeatherRuntimeActor>(EffectActor))
+    {
+        Native->SetRenderRadius(float(V3DStreamingPolicy::GetMaxRenderDistanceCm(this)));
+        SyncLocalWaterBoundsToWeather(GetWorld(), Native);
+        if ((CurrentPreset == TEXT("clear") || !bWeatherSystemEnabled || CurrentIntensity <= 0.f) && !Native->HasSurfaceDeposits())
+        {
+            CameraFollowTickerHandle.Reset();
+            DestroyEffectActor();
+            return false;
+        }
+        return true; // The native actor follows the final camera position in PostUpdateWork.
+    }
     if (IsValid(Camera))
     {
         // Intentionally follow position only.  Rain/snow stays aligned to world space instead
@@ -349,9 +474,11 @@ void UWeatherSubsystem::DestroyEffectActor()
     StopCameraFollowTicker();
 
     AActor* EffectActor = ActiveWeatherActor.Get();
+    // Relinquish ownership before calling user code. Re-entrant StopWeather must not notify
+    // the same actor recursively, and a replacement spawned by a callback must stay owned.
+    ActiveWeatherActor.Reset();
     if (!IsValid(EffectActor))
     {
-        ActiveWeatherActor.Reset();
         return;
     }
 
@@ -360,9 +487,9 @@ void UWeatherSubsystem::DestroyEffectActor()
         IWeatherEffectInterface::Execute_SetWeatherActive(EffectActor, false);
     }
 
+    if (!IsValid(EffectActor) || EffectActor->IsActorBeingDestroyed()) return;
     EffectActor->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
-    EffectActor->Destroy();
-    ActiveWeatherActor.Reset();
+    if (IsValid(EffectActor) && !EffectActor->IsActorBeingDestroyed()) EffectActor->Destroy();
 }
 
 int32 UWeatherSubsystem::ResolveRandomDurationTicks() const

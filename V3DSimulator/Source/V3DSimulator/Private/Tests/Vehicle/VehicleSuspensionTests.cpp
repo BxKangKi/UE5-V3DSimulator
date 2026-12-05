@@ -19,4 +19,29 @@ bool FV3DVehicleSuspensionDepthTest::RunTest(const FString&)
     TestEqual(TEXT("Too-short suspension reserves compression and droop"), AuthoredRestLength(30.0f, 1.0f, 20.0f, 30.0f, 0.75f), 44.25f);
     return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FV3DVehicleAsyncSupportTest,
+    "V3DSimulator.Vehicle.AsyncSupportPolicy",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FV3DVehicleAsyncSupportTest::RunTest(const FString&)
+{
+    using namespace V3DVehicleSuspensionPolicy;
+    constexpr float Support = 245000.0f;
+    constexpr float Rate = Support / 18.0f;
+    constexpr float Mass = 250.0f;
+    const float Damping = 2.0f * FMath::Sqrt(Rate * Mass);
+    for (const float SampleSeconds : {1.0f / 120.0f, 1.0f / 30.0f, 1.0f / 15.0f})
+    {
+        TestEqual(TEXT("Rest support is independent of sample interval"),
+            StableSupportForce(Support, Support, 0.0f, Rate, Damping, Mass, SampleSeconds), Support);
+        TestTrue(TEXT("Rebound damper releases support immediately"),
+            StableSupportForce(Support, Support, -20.0f, Rate, Damping, Mass, SampleSeconds) < Support);
+        TestTrue(TEXT("Compression damper opposes a fall"),
+            StableSupportForce(Support, Support, 20.0f, Rate, Damping, Mass, SampleSeconds) > Support);
+    }
+    TestEqual(TEXT("Invalid sprung mass fails closed"),
+        StableSupportForce(Support, Support, 0.0f, Rate, Damping, 0.0f, 0.01f), 0.0f);
+    return true;
+}
+
 #endif

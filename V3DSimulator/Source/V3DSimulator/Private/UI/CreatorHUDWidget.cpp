@@ -8,6 +8,7 @@
  */
 
 #include "UI/CreatorHUDWidget.h"
+#include "Character/PlayerCharacterController.h"
 #include "Setting/GameSettings.h"
 
 #include "Blueprint/WidgetTree.h"
@@ -464,6 +465,12 @@ void UCreatorHUDWidget::RefreshToolbar()
         }
     }
 
+    if (IsValid(NativeTouchInventoryButton))
+    {
+        NativeTouchInventoryButton->SetIsFocusable(false);
+        NativeTouchInventoryButton->SetVisibility(bTouchMode ? ESlateVisibility::Visible : ESlateVisibility::Collapsed);
+        NativeTouchInventoryButton->SetInstantTouchClickMode(bTouchMode);
+    }
     if (IsValid(NativeTouchInventorySize))
     {
         const float SlotExtent = GetToolbarSlotExtent();
@@ -497,6 +504,7 @@ void UCreatorHUDWidget::RefreshToolbar()
         if (!Button) continue;
         Button->SetIsFocusable(false);
         Button->SetVisibility(bTouchMode ? ESlateVisibility::Visible : ESlateVisibility::SelfHitTestInvisible);
+        Button->SetInstantTouchClickMode(bTouchMode);
         const FToolbarItem Item = Manager ? Manager->GetToolbarItemAtSlot(Index) : FToolbarItem();
         const FString Label = Item.DisplayName.IsEmpty() ? FString::FromInt(Index + 1)
             : FString::Printf(TEXT("%d\n%s"), Index + 1, *Item.DisplayName.Left(3));
@@ -630,6 +638,11 @@ void UCreatorHUDWidget::SelectAvailableItemFromUI(int32 AvailableItemIndex)
 
 void UCreatorHUDWidget::ToggleItemListFromUI()
 {
+    if (APlayerCharacterController* PC = Cast<APlayerCharacterController>(GetOwningPlayer()))
+    {
+        PC->Input_ToggleItemListPressed();
+        return;
+    }
     if (UGameManagerSubSystem* Manager = GetGameManager())
     {
         Manager->ToggleItemListWindow();

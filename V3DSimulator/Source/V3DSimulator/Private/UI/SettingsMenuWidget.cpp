@@ -87,6 +87,7 @@ namespace
             ESettingsField::AutoExposureMaxEV,
             ESettingsField::RayTracing,
             ESettingsField::HeightFog,
+            ESettingsField::SkyboxCloud,
             ESettingsField::Cloud,
             ESettingsField::Shadows,
             ESettingsField::ShadowQuality,
@@ -267,7 +268,8 @@ namespace
         case ESettingsField::AutoExposureMaxEV: return TEXT("AutoExposureMaxEV");
         case ESettingsField::RayTracing: return TEXT("RayTracing");
         case ESettingsField::HeightFog: return TEXT("HeightFog");
-        case ESettingsField::Cloud: return TEXT("Cloud");
+        case ESettingsField::SkyboxCloud: return TEXT("Cloud");
+        case ESettingsField::Cloud: return TEXT("VolumetricCloud");
         case ESettingsField::DarkMode: return TEXT("DarkMode");
         case ESettingsField::VSync: return TEXT("VSync");
         case ESettingsField::FrameRateLimit: return TEXT("FrameRateLimit");
@@ -860,6 +862,7 @@ ESettingsControlType USettingsMenuWidget::GetSettingControlType(ESettingsField F
     {
     case ESettingsField::RayTracing:
     case ESettingsField::HeightFog:
+    case ESettingsField::SkyboxCloud:
     case ESettingsField::Cloud:
     case ESettingsField::DarkMode:
     case ESettingsField::VSync:
@@ -928,6 +931,7 @@ bool USettingsMenuWidget::GetPendingBooleanSettingValue(ESettingsField Field) co
     {
     case ESettingsField::RayTracing: return bPendingRayTracing;
     case ESettingsField::HeightFog: return bPendingHeightFog;
+    case ESettingsField::SkyboxCloud: return bPendingSkyboxCloud;
     case ESettingsField::Cloud: return bPendingCloud;
     case ESettingsField::DarkMode: return bPendingDarkMode;
     case ESettingsField::VSync: return bPendingVSync;
@@ -1071,6 +1075,7 @@ void USettingsMenuWidget::ToggleSettingFromUI(ESettingsField Field)
     {
     case ESettingsField::RayTracing: bPendingRayTracing = !bPendingRayTracing; break;
     case ESettingsField::HeightFog: bPendingHeightFog = !bPendingHeightFog; break;
+    case ESettingsField::SkyboxCloud: bPendingSkyboxCloud = !bPendingSkyboxCloud; break;
     case ESettingsField::Cloud: bPendingCloud = !bPendingCloud; break;
     case ESettingsField::DarkMode: bPendingDarkMode = !bPendingDarkMode; break;
     case ESettingsField::VSync: bPendingVSync = !bPendingVSync; break;
@@ -1247,6 +1252,10 @@ void USettingsMenuWidget::BindFieldButton(ESettingsField Field, UButton* Button)
         Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleHeightFogFromUI);
         Button->OnClicked.AddDynamic(this, &USettingsMenuWidget::CycleHeightFogFromUI);
         break;
+    case ESettingsField::SkyboxCloud:
+        Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleSkyboxCloudFromUI);
+        Button->OnClicked.AddDynamic(this, &USettingsMenuWidget::CycleSkyboxCloudFromUI);
+        break;
     case ESettingsField::Cloud:
         Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleCloudFromUI);
         Button->OnClicked.AddDynamic(this, &USettingsMenuWidget::CycleCloudFromUI);
@@ -1386,6 +1395,7 @@ void USettingsMenuWidget::UnbindFieldButton(ESettingsField Field, UButton* Butto
     case ESettingsField::Exposure: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleExposureFromUI); break;
     case ESettingsField::RayTracing: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleRayTracingFromUI); break;
     case ESettingsField::HeightFog: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleHeightFogFromUI); break;
+    case ESettingsField::SkyboxCloud: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleSkyboxCloudFromUI); break;
     case ESettingsField::Cloud: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleCloudFromUI); break;
     case ESettingsField::DarkMode: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleDarkModeFromUI); break;
     case ESettingsField::VSync: Button->OnClicked.RemoveDynamic(this, &USettingsMenuWidget::CycleVSyncFromUI); break;
@@ -1501,6 +1511,7 @@ void USettingsMenuWidget::CopySettingsToPending(const UGameSettings* Settings)
     PendingAutoExposureMaxEV = FMath::IsFinite(Settings->AutoExposureMaxEV) ? FMath::Clamp(Settings->AutoExposureMaxEV, PendingAutoExposureMinEV, 20.0f) : FMath::Max(PendingAutoExposureMinEV, 13.0f);
     bPendingRayTracing = Settings->bRayTracing;
     bPendingHeightFog = Settings->bHeightFog;
+    bPendingSkyboxCloud = Settings->bSkyboxCloud;
     bPendingCloud = Settings->bCloud;
     bPendingDarkMode = Settings->bEditorDarkMode;
     bPendingVSync = Settings->bVSyncEnabled;
@@ -1544,6 +1555,7 @@ void USettingsMenuWidget::ApplyPendingToSettings(UGameSettings* Settings) const
     Settings->AutoExposureMaxEV = FMath::Clamp(PendingAutoExposureMaxEV, Settings->AutoExposureMinEV, 20.0f);
     Settings->bRayTracing = bPendingRayTracing;
     Settings->bHeightFog = bPendingHeightFog;
+    Settings->bSkyboxCloud = bPendingSkyboxCloud;
     Settings->bCloud = bPendingCloud;
     Settings->bEditorDarkMode = bPendingDarkMode;
     Settings->bVSyncEnabled = bPendingVSync;
@@ -1727,7 +1739,8 @@ FText USettingsMenuWidget::GetSettingLabelText(ESettingsField Field) const
     case ESettingsField::AutoExposureMaxEV: return FText::FromString(TEXT("Auto Exposure Max"));
     case ESettingsField::RayTracing: return FText::FromString(TEXT("Ray Tracing"));
     case ESettingsField::HeightFog: return FText::FromString(TEXT("Height Fog"));
-    case ESettingsField::Cloud: return FText::FromString(TEXT("Cloud"));
+    case ESettingsField::SkyboxCloud: return FText::FromString(TEXT("Cloud"));
+    case ESettingsField::Cloud: return FText::FromString(TEXT("Volumetric Cloud"));
     case ESettingsField::DarkMode: return FText::FromString(TEXT("Dark Mode"));
     case ESettingsField::VSync: return FText::FromString(TEXT("V-Sync"));
     case ESettingsField::FrameRateLimit: return FText::FromString(TEXT("Max Frame Rate"));
@@ -1812,6 +1825,7 @@ TArray<FText> USettingsMenuWidget::GetSettingOptionTexts(ESettingsField Field) c
         break;
     case ESettingsField::RayTracing:
     case ESettingsField::HeightFog:
+    case ESettingsField::SkyboxCloud:
     case ESettingsField::Cloud:
     case ESettingsField::DarkMode:
     case ESettingsField::VSync:
@@ -1932,6 +1946,7 @@ void USettingsMenuWidget::CyclePendingValue(ESettingsField Field, int32 Directio
         break;
     case ESettingsField::RayTracing: bPendingRayTracing = !bPendingRayTracing; break;
     case ESettingsField::HeightFog: bPendingHeightFog = !bPendingHeightFog; break;
+    case ESettingsField::SkyboxCloud: bPendingSkyboxCloud = !bPendingSkyboxCloud; break;
     case ESettingsField::Cloud: bPendingCloud = !bPendingCloud; break;
     case ESettingsField::DarkMode: bPendingDarkMode = !bPendingDarkMode; break;
     case ESettingsField::VSync: bPendingVSync = !bPendingVSync; break;
@@ -2026,6 +2041,7 @@ FText USettingsMenuWidget::GetFieldValueTextFromPending(ESettingsField Field) co
         return FText::FromString(FString::Printf(TEXT("%.1f EV"), PendingAutoExposureMaxEV));
     case ESettingsField::RayTracing: return GetBoolText(bPendingRayTracing);
     case ESettingsField::HeightFog: return GetBoolText(bPendingHeightFog);
+    case ESettingsField::SkyboxCloud: return GetBoolText(bPendingSkyboxCloud);
     case ESettingsField::Cloud: return GetBoolText(bPendingCloud);
     case ESettingsField::DarkMode: return GetBoolText(bPendingDarkMode);
     case ESettingsField::VSync: return GetBoolText(bPendingVSync);
@@ -2115,6 +2131,7 @@ void USettingsMenuWidget::CycleAmbientOcclusionIntensityFromUI() { CycleSettingV
 void USettingsMenuWidget::CycleExposureFromUI() { CycleSettingValueFromUI(ESettingsField::Exposure); }
 void USettingsMenuWidget::CycleRayTracingFromUI() { CycleSettingValueFromUI(ESettingsField::RayTracing); }
 void USettingsMenuWidget::CycleHeightFogFromUI() { CycleSettingValueFromUI(ESettingsField::HeightFog); }
+void USettingsMenuWidget::CycleSkyboxCloudFromUI() { CycleSettingValueFromUI(ESettingsField::SkyboxCloud); }
 void USettingsMenuWidget::CycleCloudFromUI() { CycleSettingValueFromUI(ESettingsField::Cloud); }
 void USettingsMenuWidget::CycleDarkModeFromUI() { CycleSettingValueFromUI(ESettingsField::DarkMode); }
 void USettingsMenuWidget::CycleVSyncFromUI() { CycleSettingValueFromUI(ESettingsField::VSync); }

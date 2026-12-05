@@ -640,7 +640,7 @@ namespace EntityArchivePrivate
         TSet<FGuid> SeenEntities;
         for (uint32 Index = 0; Index < Count; ++Index)
         {
-            FWorldChunkObject& Object = Objects.AddDefaulted_GetRef();
+            FWorldChunkObject Object;
             Object.EntityUUID = Reader.Guid();
             Object.ModelUUID = Reader.Guid();
             Object.Location = Reader.Vector();
@@ -650,23 +650,36 @@ namespace EntityArchivePrivate
             Object.AngularVelocity = Reader.Vector();
             const uint32 Enabled = Reader.U32();
             const uint32 Falloff = Reader.U32();
-            if (Enabled > 1 || Falloff > 1) { OutError = TEXT("Invalid saved gravity flags"); return false; }
-            Object.GravityField.bEnabled = Enabled != 0;
-            Object.GravityField.Falloff = static_cast<EGravityFieldFalloff>(Falloff);
+            Object.GravityField.bEnabled = (Enabled == 1);
+            Object.GravityField.Falloff = (Falloff <= 1) ? static_cast<EGravityFieldFalloff>(Falloff) : EGravityFieldFalloff::Linear;
             Object.GravityField.Priority = Reader.I32();
             Object.GravityField.RadiusCm = Reader.Double();
             Object.GravityField.StrengthCmPerSecondSquared = Reader.Double();
             Object.GravityField.LocalCenter = Reader.Vector();
-            if (!Reader.IsOk() || !Object.EntityUUID.IsValid() || !Object.ModelUUID.IsValid()
-                || !Object.GravityField.IsValid() || SeenEntities.Contains(Object.EntityUUID)
-                || !IsFiniteVector(Object.Location) || !IsFiniteQuat(Object.Rotation)
-                || !Object.Rotation.IsNormalized() || !IsFiniteVector(Object.Scale)
-                || !IsFiniteVector(Object.Velocity) || !IsFiniteVector(Object.AngularVelocity))
+            if (!Reader.IsOk())
             {
-                OutError = FString::Printf(TEXT("Invalid entity object at chunk row %u"), Index);
+                OutError = FString::Printf(TEXT("Truncated entity object at chunk row %u"), Index);
                 return false;
             }
+            if (!Object.EntityUUID.IsValid() || !Object.ModelUUID.IsValid()
+                || SeenEntities.Contains(Object.EntityUUID) || !IsFiniteVector(Object.Location))
+            {
+                UE_LOG(LogTemp, Warning, TEXT("Skipping corrupted entity row %u in .dat chunk."), Index);
+                continue;
+            }
+            // Sanitize recoverable numeric drift instead of rejecting the entire chunk.
+            if (!IsFiniteQuat(Object.Rotation) || Object.Rotation.SizeSquared() <= 1.e-8)
+                Object.Rotation = FQuat::Identity;
+            else if (!Object.Rotation.IsNormalized())
+                Object.Rotation.Normalize();
+            if (!IsFiniteVector(Object.Scale) || Object.Scale.IsNearlyZero(1.e-4))
+                Object.Scale = FVector::OneVector;
+            if (!IsFiniteVector(Object.Velocity)) Object.Velocity = FVector::ZeroVector;
+            if (!IsFiniteVector(Object.AngularVelocity)) Object.AngularVelocity = FVector::ZeroVector;
+            if (Enabled > 1 || Falloff > 1 || !Object.GravityField.IsValid())
+                Object.GravityField = FGravityFieldSettings();
             SeenEntities.Add(Object.EntityUUID);
+            Objects.Add(MoveTemp(Object));
         }
         if (!Reader.IsAtEnd())
         {
@@ -742,8 +755,9 @@ namespace EntityArchivePrivate
         State.WorldTime = Reader.Float();
         State.SelectedPlayer = Reader.String(MaxPathBytes);
         const uint32 Count = Reader.U32();
+        if (!FMath::IsFinite(State.WorldTime)) State.WorldTime = 0.0f;
         if (!Reader.IsOk() || ReadMagic != StatePayloadMagic || ReadVersion != PayloadVersion
-            || !FMath::IsFinite(State.WorldTime) || Count > MaxPlayers)
+            || Count > MaxPlayers)
         {
             OutError = TEXT("The world runtime state header is invalid");
             return false;
@@ -765,10 +779,12 @@ namespace EntityArchivePrivate
             Player.PlayerGameMode = Reader.String(MaxNameBytes);
             const uint32 ItemCount = Reader.U32();
             const FString PlayerKey = Player.PlayerId.ToLower();
+            if (!IsFiniteVector(Player.Location)) Player.Location = FVector::ZeroVector;
+            if (!FMath::IsFinite(Pitch) || !FMath::IsFinite(Yaw) || !FMath::IsFinite(Roll))
+                Player.Rotation = FRotator::ZeroRotator;
+            if (!FMath::IsFinite(Player.Health)) Player.Health = 100.0f;
+            if (Player.Level < 1) Player.Level = 1;
             if (!Reader.IsOk() || Player.PlayerId.IsEmpty() || SeenPlayers.Contains(PlayerKey)
-                || !IsFiniteVector(Player.Location) || !FMath::IsFinite(Pitch)
-                || !FMath::IsFinite(Yaw) || !FMath::IsFinite(Roll)
-                || !FMath::IsFinite(Player.Health) || Player.Level < 1
                 || ItemCount > MaxItemsPerPlayer)
             {
                 OutError = FString::Printf(TEXT("Invalid player row %u in world runtime state"), Index);

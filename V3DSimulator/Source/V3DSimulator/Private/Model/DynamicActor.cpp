@@ -8,6 +8,7 @@
  */
 
 #include "Model/DynamicActor.h"
+#include "PhysicsEngine/BodyInstance.h"
 #include "World/BuoyancyComponent.h"
 #include "Gravity/GravityFieldComponent.h"
 
@@ -378,13 +379,19 @@ void ADynamicActor::ApplyConfigToPhysicsProxy()
             Root->SetSimulatePhysics(true);
         }
 
-        if (Config.MassKg > 0.0f)
+        if (FMath::IsFinite(Config.MassKg) && Config.MassKg > 0.0f)
         {
-            Root->SetMassOverrideInKg(NAME_None, Config.MassKg, true);
+            // Keep Chaos rigid-body mass strictly >= 0.25 kg so inverse inertia never overflows.
+            Root->SetMassOverrideInKg(NAME_None, FMath::Clamp(Config.MassKg, 0.25f, 100000.0f), true);
         }
         else
         {
             Root->SetMassOverrideInKg(NAME_None, 0.0f, false);
+        }
+        Root->SetUseCCD(true);
+        if (FBodyInstance* RootBody = Root->GetBodyInstance())
+        {
+            RootBody->SetMaxDepenetrationVelocity(600.0f);
         }
 
         if (Config.bEnableBuoyancy)

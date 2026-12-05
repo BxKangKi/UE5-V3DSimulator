@@ -13,6 +13,7 @@
 #include "Character/CharacterControllerMovementComponent.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Character/CharacterController.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "Engine/AssetManager.h"
@@ -34,6 +35,7 @@
 #include "UI/TouchControlsWidget.h"
 #include "Vehicle/VehiclePawn.h"
 #include "System/GameManagerSubSystem.h"
+#include "System/MultiplayerWorldSubSystem.h"
 #include "System/V3DSimulatorGameInstance.h"
 #include "System/V3DSimulatorAssetRegistry.h"
 #include "System/SimulatorCommandSubsystem.h"
@@ -43,6 +45,8 @@
 #include "System/SimulatorFileServices.h"
 #include "TimerManager.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
+#include "Engine/GameViewportClient.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Blueprint/UserWidget.h"
 #include "Camera/CameraComponent.h"
 #include "Weather/WeatherSubsystem.h"
@@ -152,10 +156,7 @@ void APlayerCharacterController::OpenSimulationChat()
     if (!IsValid(SimulationChat)) SimulationChat = CreateWidget<USimulatorChatWidget>(this, USimulatorChatWidget::StaticClass());
     if (!SimulationChat) return;
     if (!SimulationChat->IsInViewport()) SimulationChat->AddToViewport(1000);
-    RefreshSurvivalHUD();
-    StopGameplayMotionForUI(false);
-    UWidgetBlueprintLibrary::SetInputMode_UIOnlyEx(this, SimulationChat, EMouseLockMode::DoNotLock, true);
-    bShowMouseCursor = true;
+    ApplyVisibleCursorUIState(SimulationChat, true, false);
     SimulationChat->FocusInput();
 }
 void APlayerCharacterController::CloseSimulationChat()
@@ -315,7 +316,7 @@ void APlayerCharacterController::CompleteRegistryDrivenUIInitialization(
         UClass* WidgetClass = ResolveWidgetClass(IsValid(Registry) ? Registry->CreatorHUDWidgetClass.Get() : nullptr, UCreatorHUDWidget::StaticClass());
         UCreatorHUDWidget* Widget = CreateWidget<UCreatorHUDWidget>(this, WidgetClass);
         SetCreatorHUDWidget(Widget);
-        AddTopLevelWidget(Widget, 0);
+        AddTopLevelWidget(Widget, 5);
     }
 
     // This HUD has no Blueprint dependency, including in projects with an older central registry.
@@ -821,13 +822,15 @@ void APlayerCharacterController::RefreshCreatorHUDVisibility()
     const ESlateVisibility TargetVisibility = bHideForPauseOrOverlay
         ? ESlateVisibility::Collapsed
         : ESlateVisibility::SelfHitTestInvisible;
-    if (CreatorHUDWidget->GetVisibility() != TargetVisibility)
+    const bool bVisibilityChanged = CreatorHUDWidget->GetVisibility() != TargetVisibility;
+    if (bVisibilityChanged)
     {
         CreatorHUDWidget->SetVisibility(TargetVisibility);
     }
-    if (!bHideForPauseOrOverlay)
+    const bool bTouchNow = IsTouchInterfaceEnabled();
+    if (!bHideForPauseOrOverlay && (bVisibilityChanged || bTouchNow != bPrevTouchInterfaceEnabled))
     {
-        // Keep touch-only inventory button & aim crosshair synchronized cleanly.
+        bPrevTouchInterfaceEnabled = bTouchNow;
         CreatorHUDWidget->RefreshToolbar();
     }
 }
@@ -876,8 +879,18 @@ void APlayerCharacterController::UpdateAutoFollowCamera(const float DeltaSeconds
     }
 
     const FRotator CurrentRot = GetControlRotation();
-    const FRotator DesiredRot(CurrentRot.Pitch, TargetForward.Rotation().Yaw, CurrentRot.Roll);
-    const FRotator NewRot = FMath::RInterpTo(CurrentRot, DesiredRot, FMath::Clamp(DeltaSeconds, 0.0f, 0.1f), 5.5f);
+    const float TargetYaw = TargetForward.Rotation().Yaw;
+    const float YawDelta = FMath::FindDeltaAngleDegrees(CurrentRot.Yaw, TargetYaw);
+    if (FMath::Abs(YawDelta) < 2.5f)
+    {
+        return;
+    }
+
+    // Smooth, lazy third-person camera follow: gently eases behind the player rather than snapping.
+    const float ErrorAlpha = FMath::Clamp(FMath::Abs(YawDelta) / 75.0f, 0.0f, 1.0f);
+    const float SmoothFollowSpeed = FMath::Lerp(1.35f, 2.85f, ErrorAlpha);
+    const FRotator DesiredRot(CurrentRot.Pitch, TargetYaw, CurrentRot.Roll);
+    const FRotator NewRot = FMath::RInterpTo(CurrentRot, DesiredRot, FMath::Clamp(DeltaSeconds, 0.0f, 0.1f), SmoothFollowSpeed);
     if (!NewRot.ContainsNaN())
     {
         SetControlRotation(NewRot);
@@ -905,7 +918,7 @@ void APlayerCharacterController::RefreshTouchControlsHUD()
         TouchControlsWidget = CreateWidget<UTouchControlsWidget>(this, UTouchControlsWidget::StaticClass());
         if (IsValid(TouchControlsWidget))
         {
-            TouchControlsWidget->AddToViewport(-1);
+            TouchControlsWidget->AddToPlayerScreen(-1);
         }
     }
 
@@ -918,6 +931,8 @@ void APlayerCharacterController::RefreshTouchControlsHUD()
         && IsValid(GetPawn())
         && IsValid(SubSystem) && !SubSystem->IsWorldLoading() && !SubSystem->GetGamePaused()
         && !bUIInputMode && !bMenuWorldTravelPending
+        && !(IsValid(PauseMenuWidget) && PauseMenuWidget->IsVisible())
+        && !(IsValid(SettingsMenuWidget) && SettingsMenuWidget->IsVisible())
         && !(IsValid(SimulationChat) && SimulationChat->IsInViewport());
 
     const ESlateVisibility TargetVisibility = bShowTouch ? ESlateVisibility::Visible : ESlateVisibility::Collapsed;
@@ -931,9 +946,114 @@ void APlayerCharacterController::RefreshTouchControlsHUD()
     }
 }
 
+bool APlayerCharacterController::HasActiveModalOrOverlayUI(UUserWidget** OutFocusWidget) const
+{
+    if (OutFocusWidget)
+    {
+        *OutFocusWidget = nullptr;
+    }
+
+    if (UMultiplayerWorldSubSystem* Multiplayer = UMultiplayerWorldSubSystem::Get(this))
+    {
+        if (Multiplayer->CanCancelConnection())
+        {
+            return true;
+        }
+    }
+
+    UGameManagerSubSystem* Manager = IsValid(SubSystem.Get())
+        ? SubSystem.Get()
+        : UGameManagerSubSystem::FindGameManager(this);
+
+    if (IsValid(Manager) && Manager->IsWorldLoading())
+    {
+        return true;
+    }
+
+    if (IsValid(SettingsMenuWidget) && SettingsMenuWidget->IsInViewport() && SettingsMenuWidget->IsVisible())
+    {
+        if (OutFocusWidget) *OutFocusWidget = SettingsMenuWidget.Get();
+        return true;
+    }
+
+    if (IsValid(PauseMenuWidget) && PauseMenuWidget->IsInViewport() && PauseMenuWidget->IsVisible())
+    {
+        if (OutFocusWidget) *OutFocusWidget = PauseMenuWidget.Get();
+        return true;
+    }
+
+    if (IsValid(SimulationChat) && SimulationChat->IsInViewport() && SimulationChat->IsVisible())
+    {
+        if (OutFocusWidget) *OutFocusWidget = SimulationChat.Get();
+        return true;
+    }
+
+    if (IsValid(Manager) && (Manager->IsItemListWindowOpen() || Manager->GetGamePaused()))
+    {
+        return true;
+    }
+
+    return false;
+}
+
+void APlayerCharacterController::ApplyVisibleCursorUIState(UUserWidget* WidgetToFocus, const bool bUseUIOnly, const bool bStopVelocity)
+{
+    // Cancel any queued next-tick gameplay recovery so it cannot flip cursor/input back to GameOnly.
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().ClearTimer(GameplayInputRecoveryHandle);
+    }
+
+    bUIInputMode = true;
+    RefreshSurvivalHUD();
+    RefreshCreatorHUDVisibility();
+    RefreshTouchControlsHUD();
+
+    // Set cursor visibility BEFORE SetInputMode / ReleaseAllPointerCapture so immediate Slate
+    // cursor queries (especially on macOS / PIE) see ShouldShowMouseCursor() == true.
+    SetShowMouseCursor(true);
+    CurrentMouseCursor = EMouseCursor::Default;
+    bEnableClickEvents = true;
+    bEnableMouseOverEvents = true;
+
+    // Non-focusable roots (e.g. loading screens) cause Slate warnings if passed to SetInputMode.
+    UUserWidget* SafeFocusWidget = IsValid(WidgetToFocus) && WidgetToFocus->IsFocusable()
+        ? WidgetToFocus
+        : nullptr;
+    if (bUseUIOnly)
+    {
+        UWidgetBlueprintLibrary::SetInputMode_UIOnlyEx(this, SafeFocusWidget, EMouseLockMode::DoNotLock, true);
+    }
+    else
+    {
+        UWidgetBlueprintLibrary::SetInputMode_GameAndUIEx(
+            this,
+            SafeFocusWidget,
+            EMouseLockMode::DoNotLock,
+            false,
+            false);
+    }
+
+    // Enforce NoCapture and HideCursorDuringCapture=false AFTER SetInputMode, because
+    // FInputModeGameAndUI::ApplyInputMode overwrites MouseCaptureMode on the viewport client.
+    if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+    {
+        ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+        ViewportClient->SetMouseLockMode(EMouseLockMode::DoNotLock);
+        ViewportClient->SetHideCursorDuringCapture(false);
+    }
+    if (FSlateApplication::IsInitialized())
+    {
+        FSlateApplication::Get().ReleaseAllPointerCapture();
+        FSlateApplication::Get().QueryCursor();
+    }
+
+    StopGameplayMotionForUI(bStopVelocity);
+    SetGameplayInputSuppressed(true);
+}
+
 void APlayerCharacterController::ApplyGameInputMode()
 {
-    if (IsValid(SimulationChat) && SimulationChat->IsInViewport()) return;
     // Late UI/Blueprint callbacks must not re-enable gameplay input during level travel.
     if (bMenuWorldTravelPending)
     {
@@ -943,6 +1063,16 @@ void APlayerCharacterController::ApplyGameInputMode()
     if (IsValid(SubSystem) && SubSystem->IsWorldLoading())
     {
         ApplyLoadingInputMode(nullptr);
+        return;
+    }
+
+    // Protect any still-open modal or overlay UI (Pause, Settings, Chat, Item List, Connection)
+    // from async gameplay callbacks (ragdoll recovery, vehicle exit, world load completion).
+    UUserWidget* ActiveOverlayWidget = nullptr;
+    if (HasActiveModalOrOverlayUI(&ActiveOverlayWidget))
+    {
+        const bool bIsChatActive = IsValid(SimulationChat) && ActiveOverlayWidget == SimulationChat.Get();
+        ApplyVisibleCursorUIState(ActiveOverlayWidget, bIsChatActive, false);
         return;
     }
 
@@ -964,22 +1094,47 @@ void APlayerCharacterController::ApplyGameInputMode()
     RefreshTouchControlsHUD();
     if (IsTouchInterfaceEnabled())
     {
+        SetShowMouseCursor(true);
+        CurrentMouseCursor = EMouseCursor::Default;
+        bEnableTouchEvents = true;
+        bEnableClickEvents = true;
+        bEnableMouseOverEvents = true;
         FInputModeGameAndUI TouchInputMode;
         TouchInputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
         TouchInputMode.SetHideCursorDuringCapture(false);
         SetInputMode(TouchInputMode);
-        bShowMouseCursor = true;
-        bEnableTouchEvents = true;
-        bEnableClickEvents = false;
-        bEnableMouseOverEvents = false;
+        if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+        {
+            ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+            ViewportClient->SetMouseLockMode(EMouseLockMode::DoNotLock);
+            ViewportClient->SetHideCursorDuringCapture(false);
+        }
+        if (FSlateApplication::IsInitialized())
+        {
+            FSlateApplication::Get().ReleaseAllPointerCapture();
+            FSlateApplication::Get().QueryCursor();
+        }
     }
     else
     {
-        UWidgetBlueprintLibrary::SetInputMode_GameOnly(this, false);
-        UWidgetBlueprintLibrary::SetFocusToGameViewport();
-        bShowMouseCursor = !bHideMouseCursorDuringGameplay;
+        FInputModeGameOnly GameInputMode;
+        GameInputMode.SetConsumeCaptureMouseDown(false);
+        SetInputMode(GameInputMode);
+        SetShowMouseCursor(!bHideMouseCursorDuringGameplay);
         bEnableClickEvents = false;
         bEnableMouseOverEvents = false;
+        if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+        {
+            ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::CapturePermanently_IncludingInitialMouseDown);
+            ViewportClient->SetMouseLockMode(bHideMouseCursorDuringGameplay ? EMouseLockMode::LockAlways : EMouseLockMode::LockOnCapture);
+            ViewportClient->SetHideCursorDuringCapture(bHideMouseCursorDuringGameplay);
+        }
+        UWidgetBlueprintLibrary::SetFocusToGameViewport();
+        if (FSlateApplication::IsInitialized())
+        {
+            FSlateApplication::Get().SetAllUserFocusToGameViewport();
+            FSlateApplication::Get().QueryCursor();
+        }
     }
 
     // Reset the entire controller ignore-input stack. Calling SetIgnore*Input(false) only pops one
@@ -1014,44 +1169,12 @@ void APlayerCharacterController::ApplyUIInputMode(UUserWidget* WidgetToFocus)
         return;
     }
 
-    bUIInputMode = true;
-    RefreshSurvivalHUD();
-    UUserWidget* SafeFocusWidget = IsValid(WidgetToFocus) && WidgetToFocus->IsFocusable()
-        ? WidgetToFocus
-        : nullptr;
-    UWidgetBlueprintLibrary::SetInputMode_GameAndUIEx(
-        this,
-        SafeFocusWidget,
-        EMouseLockMode::DoNotLock,
-        true,
-        false);
-    bShowMouseCursor = true;
-    bEnableClickEvents = true;
-    bEnableMouseOverEvents = true;
-    StopGameplayMotionForUI(false);
-    SetGameplayInputSuppressed(true);
+    ApplyVisibleCursorUIState(WidgetToFocus, false, false);
 }
 
 void APlayerCharacterController::ApplyLoadingInputMode(UUserWidget* WidgetToFocus)
 {
-    bUIInputMode = true;
-    RefreshSurvivalHUD();
-    // Loading-screen roots are commonly non-focusable. Passing one to SetInputMode causes Slate
-    // to emit "Attempting to focus Non-Focusable widget SObjectWidget" on every build/load.
-    UUserWidget* SafeFocusWidget = IsValid(WidgetToFocus) && WidgetToFocus->IsFocusable()
-        ? WidgetToFocus
-        : nullptr;
-    UWidgetBlueprintLibrary::SetInputMode_GameAndUIEx(
-        this,
-        SafeFocusWidget,
-        EMouseLockMode::DoNotLock,
-        false,
-        false);
-    bShowMouseCursor = true;
-    bEnableClickEvents = true;
-    bEnableMouseOverEvents = true;
-    StopGameplayMotionForUI(true);
-    SetGameplayInputSuppressed(true);
+    ApplyVisibleCursorUIState(WidgetToFocus, false, true);
 }
 
 void APlayerCharacterController::StopGameplayMotionForUI(const bool bStopVelocity)
@@ -1113,7 +1236,7 @@ void APlayerCharacterController::FinalizeGameplayInputRecovery()
     {
         SubSystem = UGameManagerSubSystem::GetSubSystem(this);
     }
-    if (IsValid(SubSystem) && (SubSystem->IsWorldLoading() || SubSystem->GetGamePaused()))
+    if (HasActiveModalOrOverlayUI())
     {
         return;
     }
@@ -1126,22 +1249,47 @@ void APlayerCharacterController::FinalizeGameplayInputRecovery()
     RefreshTouchControlsHUD();
     if (IsTouchInterfaceEnabled())
     {
+        SetShowMouseCursor(true);
+        CurrentMouseCursor = EMouseCursor::Default;
+        bEnableTouchEvents = true;
+        bEnableClickEvents = true;
+        bEnableMouseOverEvents = true;
         FInputModeGameAndUI TouchInputMode;
         TouchInputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
         TouchInputMode.SetHideCursorDuringCapture(false);
         SetInputMode(TouchInputMode);
-        bShowMouseCursor = true;
-        bEnableTouchEvents = true;
-        bEnableClickEvents = false;
-        bEnableMouseOverEvents = false;
+        if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+        {
+            ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+            ViewportClient->SetMouseLockMode(EMouseLockMode::DoNotLock);
+            ViewportClient->SetHideCursorDuringCapture(false);
+        }
+        if (FSlateApplication::IsInitialized())
+        {
+            FSlateApplication::Get().ReleaseAllPointerCapture();
+            FSlateApplication::Get().QueryCursor();
+        }
     }
     else
     {
-        UWidgetBlueprintLibrary::SetInputMode_GameOnly(this, false);
-        UWidgetBlueprintLibrary::SetFocusToGameViewport();
-        bShowMouseCursor = !bHideMouseCursorDuringGameplay;
+        FInputModeGameOnly GameInputMode;
+        GameInputMode.SetConsumeCaptureMouseDown(false);
+        SetInputMode(GameInputMode);
+        SetShowMouseCursor(!bHideMouseCursorDuringGameplay);
         bEnableClickEvents = false;
         bEnableMouseOverEvents = false;
+        if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+        {
+            ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::CapturePermanently_IncludingInitialMouseDown);
+            ViewportClient->SetMouseLockMode(bHideMouseCursorDuringGameplay ? EMouseLockMode::LockAlways : EMouseLockMode::LockOnCapture);
+            ViewportClient->SetHideCursorDuringCapture(bHideMouseCursorDuringGameplay);
+        }
+        UWidgetBlueprintLibrary::SetFocusToGameViewport();
+        if (FSlateApplication::IsInitialized())
+        {
+            FSlateApplication::Get().SetAllUserFocusToGameViewport();
+            FSlateApplication::Get().QueryCursor();
+        }
     }
     SetGameplayInputSuppressed(false);
     ApplyConfiguredInputMappingContexts();
@@ -1152,6 +1300,10 @@ void APlayerCharacterController::FinalizeGameplayInputRecovery()
 
 void APlayerCharacterController::LockInputForMenuWorldTravel()
 {
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().ClearTimer(GameplayInputRecoveryHandle);
+    }
     bUIInputMode = true;
     RefreshSurvivalHUD();
     StopGameplayMotionForUI();
@@ -1610,14 +1762,43 @@ int32 APlayerCharacterController::CountAssignedEnhancedInputActions() const
 
 void APlayerCharacterController::BindDirectMouseInputs()
 {
-    if (!bBindMouseButtons || !InputComponent)
+    if (!InputComponent)
     {
         return;
     }
 
-    InputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &APlayerCharacterController::Input_PrimaryPressed);
-    InputComponent->BindKey(EKeys::RightMouseButton, IE_Pressed, this, &APlayerCharacterController::Input_SecondaryPressed);
-    InputComponent->BindKey(EKeys::RightMouseButton, IE_Released, this, &APlayerCharacterController::Input_SecondaryReleased);
+    if (bBindMouseButtons)
+    {
+        InputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &APlayerCharacterController::Input_PrimaryPressed);
+        InputComponent->BindKey(EKeys::RightMouseButton, IE_Pressed, this, &APlayerCharacterController::Input_SecondaryPressed);
+        InputComponent->BindKey(EKeys::RightMouseButton, IE_Released, this, &APlayerCharacterController::Input_SecondaryReleased);
+    }
+
+    // Fallback when Enhanced Input LookAction is unassigned so mouse look always rotates the camera.
+    if (!IsValid(LookAction))
+    {
+        FInputAxisKeyBinding MouseXBinding(EKeys::MouseX);
+        MouseXBinding.bConsumeInput = false;
+        MouseXBinding.AxisDelegate.GetDelegateForManualSet().BindLambda([WeakThis = TWeakObjectPtr<APlayerCharacterController>(this)](float Value)
+        {
+            if (APlayerCharacterController* Self = WeakThis.Get(); Self && !FMath::IsNearlyZero(Value))
+            {
+                Self->Input_Look(FVector2D(Value, 0.0));
+            }
+        });
+        InputComponent->AxisKeyBindings.Add(MoveTemp(MouseXBinding));
+
+        FInputAxisKeyBinding MouseYBinding(EKeys::MouseY);
+        MouseYBinding.bConsumeInput = false;
+        MouseYBinding.AxisDelegate.GetDelegateForManualSet().BindLambda([WeakThis = TWeakObjectPtr<APlayerCharacterController>(this)](float Value)
+        {
+            if (APlayerCharacterController* Self = WeakThis.Get(); Self && !FMath::IsNearlyZero(Value))
+            {
+                Self->Input_Look(FVector2D(0.0, -Value));
+            }
+        });
+        InputComponent->AxisKeyBindings.Add(MoveTemp(MouseYBinding));
+    }
 }
 
 bool APlayerCharacterController::ConsumeInputDebounce(double& LastInputTime)
@@ -1757,6 +1938,12 @@ void APlayerCharacterController::Input_JumpStarted()
         {
             LastJumpPressTime = -10.0;
             CharacterCtrl->Flying();
+            // Minecraft-style: if double-tap just entered Flying mode, keep ascending while Jump stays held.
+            if (const UCharacterMovementComponent* MoveComp = CharacterCtrl->GetCharacterMovement();
+                IsValid(MoveComp) && MoveComp->IsFlying())
+            {
+                CharacterCtrl->Jumping(true);
+            }
             return;
         }
         LastJumpPressTime = Now;
@@ -1864,20 +2051,13 @@ void APlayerCharacterController::Input_SecondaryPressed()
         return;
     }
 
-    if (UGameManagerSubSystem* Manager = GetGameManager())
-    {
-        // Keyboard & mouse: hold right-click to aim.
-        Manager->SetPlacementAimActive(true);
-    }
+    // Keyboard & mouse: toggle right-click aim ON/OFF on each press.
+    Input_SecondaryToggle();
 }
 
 void APlayerCharacterController::Input_SecondaryReleased()
 {
-    if (UGameManagerSubSystem* Manager = GetGameManager())
-    {
-        // Keyboard & mouse: releasing right-click immediately ends aiming and clears guide mesh.
-        Manager->SetPlacementAimActive(false);
-    }
+    // Right-click aim uses toggle behavior; releasing RMB keeps the current aim state.
 }
 
 void APlayerCharacterController::Input_SecondaryToggle()

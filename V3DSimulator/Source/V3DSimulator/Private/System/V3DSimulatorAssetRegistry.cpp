@@ -21,6 +21,10 @@ UV3DSimulatorAssetRegistry::UV3DSimulatorAssetRegistry(const FObjectInitializer&
         FSoftObjectPath(TEXT("/Game/Blueprints/UI/WBP_ProjectSelection.WBP_ProjectSelection_C")));
     BuildStatusWidgetClass = TSoftClassPtr<UBuildStatusWidget>(
         FSoftObjectPath(TEXT("/Game/Blueprints/UI/WBP_BuildStatus.WBP_BuildStatus_C")));
+    RainWeatherActorClass = TSoftClassPtr<AActor>(FSoftObjectPath(
+        TEXT("/ShaderLibrary/Niagara/Weather/BP_Weather.BP_Weather_C")));
+    WeatherSurfaceDecalMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(
+        TEXT("/ShaderLibrary/Decals/M_WeatherDecal.M_WeatherDecal")));
     OceanPostProcessMaterial = TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(
         TEXT("/ShaderLibrary/Water/PostProcessing/MPP_UnderWater.MPP_UnderWater")));
     EnsureMenuDefaults();
@@ -37,6 +41,9 @@ void UV3DSimulatorAssetRegistry::EnsureMenuDefaults()
     if (ShaderLibraryMPC.IsNull())
         ShaderLibraryMPC = TSoftObjectPtr<UMaterialParameterCollection>(FSoftObjectPath(
             TEXT("/ShaderLibrary/MPC_ShaderLibrary.MPC_ShaderLibrary")));
+    if (SkyboxMesh.IsNull())
+        SkyboxMesh = TSoftObjectPtr<UStaticMesh>(FSoftObjectPath(
+            TEXT("/ShaderLibrary/Skybox/SM_Skybox.SM_Skybox")));
     if (CreatorHUDWidgetClass.IsNull())
         CreatorHUDWidgetClass = TSoftClassPtr<UCreatorHUDWidget>(UCreatorHUDWidget::StaticClass());
     if (PauseMenuWidgetClass.IsNull())

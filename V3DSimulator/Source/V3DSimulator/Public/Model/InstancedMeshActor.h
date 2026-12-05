@@ -74,8 +74,9 @@ public:
     bool RemoveNodeInstance(FName NodeName);
     /** Unloads an entire HISM cluster page in one shot instead of per-instance RemoveInstance churn. */
     bool UnloadWholeClusterPageForNode(FName NodeName, const TSet<FName>& PendingUnloadSet, TArray<FName>& OutRemovedNodes);
-    /** Starts at most two bounded async tree builds per slice; never waits on the game thread. */
+    /** Requests at most one async tree build per slice; retains deferred work until fully built. */
     bool FlushInstanceRenderUpdates(bool bFinalize = false);
+    void ForceCompleteChunkTrees();
     bool CanMutateNode(FName NodeName) const;
     bool AreChunkTreesReady() const;
 

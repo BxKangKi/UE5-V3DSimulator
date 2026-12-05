@@ -36,6 +36,7 @@ public class ShaderLibrary : ModuleRules
             new string[]
             {
                 "Niagara",
+                "ProceduralMeshComponent",
                 "Projects",
                 "RenderCore",
                 "RHI"

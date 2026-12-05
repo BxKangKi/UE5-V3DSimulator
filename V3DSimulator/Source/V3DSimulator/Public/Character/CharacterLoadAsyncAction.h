@@ -83,6 +83,8 @@ private:
 
     TMap<FString, FString> PendingBoneMap;
     FTimerHandle GameThreadStageTimer;
+    /** A single-use async action: progress callbacks may synchronously call Activate again. */
+    bool bActivated = false;
     bool bCancelled = false;
     bool bFinished = false;
     /** Native-only archive table work remains alive until its tracked GT cleanup callback. */

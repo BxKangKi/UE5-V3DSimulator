@@ -13,7 +13,7 @@ public class V3DSimulatorEditor : ModuleRules
         });
         PrivateDependencyModuleNames.AddRange(new[]
         {
-            "V3DSimulator", "V3DRuntime", "Slate", "SlateCore", "ToolMenus", "BlueprintGraph", "AnimGraph", "KismetCompiler", "MaterialEditor", "AssetRegistry", "DeveloperToolSettings"
+            "V3DSimulator", "V3DRuntime", "Slate", "SlateCore", "ToolMenus", "BlueprintGraph", "AnimGraph", "KismetCompiler", "MaterialEditor", "Niagara", "NiagaraEditor", "AssetRegistry", "DeveloperToolSettings"
         });
     }
 }

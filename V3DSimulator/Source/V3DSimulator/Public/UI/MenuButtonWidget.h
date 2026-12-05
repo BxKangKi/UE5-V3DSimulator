@@ -90,6 +90,9 @@ public:
     UFUNCTION(BlueprintCallable, Category="Menu Button")
     void TriggerClick();
 
+    /** Configures MouseDown/TouchDown firing so HUD hotbar & inventory buttons respond on first tap. */
+    void SetInstantTouchClickMode(bool bInstant);
+
     UFUNCTION(BlueprintPure, Category="Menu Button")
     FString GetButtonKey() const { return ButtonKey; }
 

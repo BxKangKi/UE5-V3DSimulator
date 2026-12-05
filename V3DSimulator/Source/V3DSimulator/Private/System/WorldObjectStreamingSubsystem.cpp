@@ -110,6 +110,7 @@ void UWorldObjectStreamingSubsystem::Start(const FString& InWorldRoot, const flo
         RequestedRadiusMeters * 100.0f, 12800.0f, 204800.0f);
     ++Generation;
     bRunning = true;
+    bInitialAreaReadyOnce = false;
     // Rebuild once now, then wait a full interval instead of repeating the same radius scan on the
     // immediately following tick.
     bHasLastDesiredSnapshot = false;
@@ -147,6 +148,7 @@ void UWorldObjectStreamingSubsystem::Stop()
     TGuardValue<bool> StopGuard(bStopInProgress, true);
     ++Generation;
     bRunning = false;
+    bInitialAreaReadyOnce = false;
     CommandEntityIndex.Empty(); NextCommandIndexAt = 0;
     bHasPriorityStreamingFocus = false;
     PriorityStreamingFocus = FVector::ZeroVector;
@@ -156,6 +158,8 @@ void UWorldObjectStreamingSubsystem::Stop()
     LoadingChunks.Empty();
     DesiredChunks.Empty();
     FailedLoadRetryAt.Empty();
+    FailedLoadAttempts.Empty();
+    InitialLoadFailure.Reset();
     ActiveLoads = 0;
 
     // Rebuild the changed portion of the spatial index from final actor transforms. Reserving one
@@ -588,6 +592,7 @@ void UWorldObjectStreamingSubsystem::RebuildDesiredChunks()
             });
         if (!NewDesired.Contains(FailedCoordinate) && !bHasPendingRegistration)
         {
+            FailedLoadAttempts.Remove(FailedCoordinate);
             It.RemoveCurrent();
         }
     }
@@ -599,6 +604,7 @@ void UWorldObjectStreamingSubsystem::RebuildDesiredChunks()
 void UWorldObjectStreamingSubsystem::QueueLoad(const FWorldChunkCoordinate& Coordinate, const bool bTransient)
 {
     if (LoadedChunks.Contains(Coordinate) || LoadingChunks.Contains(Coordinate)) return;
+    if (FailedLoadAttempts.FindRef(Coordinate) >= MaxChunkReadAttempts) return;
 
     // Persistent corruption must not enqueue and log ten reads per second. A later rebuild or a
     // boundary check retries after this short cooldown while readiness remains explicitly false.
@@ -660,6 +666,7 @@ void UWorldObjectStreamingSubsystem::PumpLoads()
         {
             LoadingChunks.Remove(Coordinate);
             FailedLoadRetryAt.Remove(Coordinate);
+            FailedLoadAttempts.Remove(Coordinate);
             InstallLoadedChunk(
                 Coordinate, bTransient, TArray<FWorldChunkObject>());
             continue;
@@ -707,6 +714,45 @@ void UWorldObjectStreamingSubsystem::PumpLoads()
                 return Self && Self->bRunning && Self->Generation == RequestGeneration;
             });
     }
+}
+
+void UWorldObjectStreamingSubsystem::RetryFailedLoads()
+{
+    check(IsInGameThread());
+    if (FailedLoadRetryAt.IsEmpty()) return;
+    const double Now = FPlatformTime::Seconds();
+    TArray<FPendingLoad, TInlineAllocator<8>> Due;
+    for (auto It = FailedLoadRetryAt.CreateIterator(); It; ++It)
+    {
+        const FWorldChunkCoordinate Coordinate = It.Key();
+        const bool bDesired = DesiredChunks.Contains(Coordinate);
+        const bool bPendingPlacement = PendingRegistrations.ContainsByPredicate(
+            [&Coordinate](const FPendingRegistration& Pending)
+            { return Pending.Actor.IsValid() && Pending.Coordinate == Coordinate; });
+        if (!bDesired && !bPendingPlacement)
+        {
+            // Cancelled speculative cells must not retain the startup barrier indefinitely.
+            FailedLoadAttempts.Remove(Coordinate);
+            It.RemoveCurrent();
+        }
+        else if (Now >= It.Value() && FailedLoadAttempts.FindRef(Coordinate) < MaxChunkReadAttempts)
+        {
+            Due.Add({Coordinate, !bDesired});
+        }
+    }
+    // QueueLoad removes retry markers, so it must run after the map iterator is gone.
+    for (const FPendingLoad& Request : Due)
+        QueueLoad(Request.Coordinate, Request.bTransientBoundaryLoad);
+}
+
+FString UWorldObjectStreamingSubsystem::DescribeLoadingState() const
+{
+    check(IsInGameThread());
+    int32 PendingSpawns = 0;
+    for (const auto& Pair : LoadedChunks)
+        PendingSpawns += Pair.Value.PendingSpawnIndices.Num() + (Pair.Value.bSpawnInFlight ? 1 : 0);
+    return FString::Printf(TEXT("Chunks running=%d resident=%d queued=%d active=%d retry=%d spawns=%d"),
+        bRunning, LoadedChunks.Num(), PendingLoads.Num(), ActiveLoads, FailedLoadRetryAt.Num(), PendingSpawns);
 }
 
 void UWorldObjectStreamingSubsystem::InstallLoadedChunk(
@@ -771,17 +817,30 @@ void UWorldObjectStreamingSubsystem::FinishLoad(
     LoadingChunks.Remove(Coordinate);
     if (!bSuccess)
     {
+        const int32 Attempts = ++FailedLoadAttempts.FindOrAdd(Coordinate);
         FailedLoadRetryAt.Add(
             Coordinate,
             FPlatformTime::Seconds() + FailedLoadRetryDelaySeconds);
         UE_LOG(LogTemp, Error, TEXT("Entity chunk rejected. Archive=%s Chunk=(%d,%d,%d) Reason=%s"),
             Archive.IsValid() ? *Archive->GetPath() : TEXT("<closed>"),
             Coordinate.X, Coordinate.Y, Coordinate.Z, *Error);
+        const bool bRequired = DesiredChunks.Contains(Coordinate) || PendingRegistrations.ContainsByPredicate(
+            [&Coordinate](const FPendingRegistration& Pending)
+            { return Pending.Actor.IsValid() && Pending.Coordinate == Coordinate; });
+        if (bRequired && Attempts >= MaxChunkReadAttempts && InitialLoadFailure.IsEmpty())
+        {
+            // Preserve the original archive row. Treating a bad payload as an empty chunk
+            // would let autosave erase data and would falsely report a successful world load.
+            InitialLoadFailure = FString::Printf(
+                TEXT("World-object chunk (%d,%d,%d) failed after %d reads: %s"),
+                Coordinate.X, Coordinate.Y, Coordinate.Z, Attempts, *Error);
+        }
         PumpLoads();
         return;
     }
 
     FailedLoadRetryAt.Remove(Coordinate);
+    FailedLoadAttempts.Remove(Coordinate);
     const bool bHasPendingPlacement = PendingRegistrations.ContainsByPredicate(
         [&Coordinate](const FPendingRegistration& Value) { return Value.Coordinate == Coordinate; });
     if (!bTransient && !DesiredChunks.Contains(Coordinate) && !bHasPendingPlacement)
@@ -932,8 +991,10 @@ AActor* UWorldObjectStreamingSubsystem::SpawnObject(const FWorldChunkObject& Obj
         if (UPrimitiveComponent* Primitive = Cast<UPrimitiveComponent>(Spawned->GetRootComponent());
             IsValid(Primitive) && Primitive->IsSimulatingPhysics())
         {
-            Primitive->SetPhysicsLinearVelocity(Object.Velocity);
-            Primitive->SetPhysicsAngularVelocityInRadians(Object.AngularVelocity);
+            const FVector SafeLinVel = Object.Velocity.ContainsNaN() ? FVector::ZeroVector : Object.Velocity.GetClampedToMaxSize(12000.0);
+            const FVector SafeAngVel = Object.AngularVelocity.ContainsNaN() ? FVector::ZeroVector : Object.AngularVelocity.GetClampedToMaxSize(30.0);
+            Primitive->SetPhysicsLinearVelocity(SafeLinVel);
+            Primitive->SetPhysicsAngularVelocityInRadians(SafeAngVel);
         }
         if (UStreamingMovementGateSubsystem* Gate = World->GetSubsystem<UStreamingMovementGateSubsystem>())
         {
@@ -1411,11 +1472,13 @@ void UWorldObjectStreamingSubsystem::PumpSpawns()
         if (!Pair.Value.bUnloadAfterSave && !Pair.Value.PendingSpawnIndices.IsEmpty()) Ready.Add(Pair.Key);
     if (Ready.IsEmpty()) return;
     const uint64 Session = Generation;
-    const double Deadline = FPlatformTime::Seconds() + 0.002;
+    const bool bInitialBurst = !bInitialAreaReadyOnce;
+    const double Deadline = FPlatformTime::Seconds() + (bInitialBurst ? 0.008 : 0.002);
+    const int32 MaxSpawnsThisTick = bInitialBurst ? 48 : 16;
     int32 Spawned = 0;
     // Round robin across chunks: file reads and independent actor loads keep overlapping while
     // UObject creation yields every frame. A single native SpawnObject call cannot be preempted.
-    while (!Ready.IsEmpty() && Spawned < 16 && FPlatformTime::Seconds() < Deadline)
+    while (!Ready.IsEmpty() && Spawned < MaxSpawnsThisTick && FPlatformTime::Seconds() < Deadline)
     {
         SpawnRoundRobin %= Ready.Num();
         const FWorldChunkCoordinate Coordinate = Ready[SpawnRoundRobin];
@@ -1460,6 +1523,9 @@ void UWorldObjectStreamingSubsystem::Tick(float DeltaTime)
     if (!bRunning || bTickInProgress || !HasPersistenceAuthority()) return;
     TGuardValue<bool> TickGuard(bTickInProgress, true);
     const uint64 Session = Generation;
+    // RebuildDesiredChunks intentionally returns early for stationary observers. Retry work
+    // has its own clock and must not depend on movement, especially during the loading screen.
+    RetryFailedLoads();
     DesiredRefreshAccumulator -= FMath::Max(0.0f, DeltaTime);
     if (DesiredRefreshAccumulator <= 0.0f)
     {
@@ -1471,6 +1537,7 @@ void UWorldObjectStreamingSubsystem::Tick(float DeltaTime)
     }
     PumpSpawns();
     if (!bRunning || Generation != Session) return;
+    if (!bInitialAreaReadyOnce && IsInitialAreaReady()) { bInitialAreaReadyOnce = true; }
     UpdateObjectsAndCrossings();
     PumpLoads();
 
@@ -1496,6 +1563,53 @@ void UWorldObjectStreamingSubsystem::Tick(float DeltaTime)
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "Misc/ScopeExit.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FV3DStationaryChunkRetryTest,
+    "V3DSimulator.World.Startup.StationaryChunkRetry",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FV3DStationaryChunkRetryTest::RunTest(const FString&)
+{
+    const auto Values = UWorld::InitializationValues().AllowAudioPlayback(false)
+        .CreatePhysicsScene(false).CreateNavigation(false).CreateAISystem(false).ShouldSimulatePhysics(false);
+    UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, NAME_None,
+        nullptr, true, ERHIFeatureLevel::Num, &Values);
+    if (!TestNotNull(TEXT("World"), World)) return false;
+    ON_SCOPE_EXIT { World->DestroyWorld(false); };
+    auto* Streamer = World->GetSubsystem<UWorldObjectStreamingSubsystem>();
+    if (!TestNotNull(TEXT("Streamer"), Streamer)) return false;
+    ON_SCOPE_EXIT { Streamer->Stop(); };
+    const FWorldChunkCoordinate Due{0, 0, 0}, Cooling{1, 0, 0}, Obsolete{2, 0, 0};
+    Streamer->bRunning = true;
+    Streamer->bHasLastDesiredSnapshot = true;
+    Streamer->LastDesiredLoadRadiusCm = Streamer->LoadRadiusCentimeters;
+    Streamer->DesiredChunks.Add(Due);
+    Streamer->DesiredChunks.Add(Cooling);
+    Streamer->FailedLoadRetryAt.Add(Due, -1.0);
+    Streamer->FailedLoadRetryAt.Add(Cooling, FPlatformTime::Seconds() + 60.0);
+    Streamer->FailedLoadRetryAt.Add(Obsolete, -1.0);
+    // Occupy dispatch slots to observe scheduling without starting a disk read in this test.
+    Streamer->ActiveLoads = Streamer->MaxConcurrentLoads;
+    Streamer->Tick(1.0f / 60.0f);
+    TestTrue(TEXT("Stationary cached view still queues an expired retry"), Streamer->LoadingChunks.Contains(Due));
+    TestEqual(TEXT("One retry queued"), Streamer->PendingLoads.Num(), 1);
+    TestTrue(TEXT("Unexpired cooldown retained"), Streamer->FailedLoadRetryAt.Contains(Cooling));
+    TestFalse(TEXT("Undesired retry no longer blocks startup"), Streamer->FailedLoadRetryAt.Contains(Obsolete));
+    Streamer->Tick(1.0f / 60.0f);
+    TestEqual(TEXT("Already queued retry is not duplicated"), Streamer->PendingLoads.Num(), 1);
+    Streamer->PendingLoads.Reset();
+    Streamer->LoadingChunks.Reset();
+    Streamer->FailedLoadRetryAt.Reset();
+    Streamer->ActiveLoads = 0;
+    AddExpectedError(TEXT("Entity chunk rejected"), EAutomationExpectedErrorFlags::Contains, 3);
+    for (int32 Attempt = 0; Attempt < 3; ++Attempt)
+        Streamer->FinishLoad(Due, false, false, TArray<FWorldChunkObject>(), FString(TEXT("bad checksum")), Streamer->Generation);
+    TestFalse(TEXT("Repeated corruption has a terminal diagnostic"), Streamer->GetInitialLoadFailure().IsEmpty());
+    TestFalse(TEXT("Corrupt data is never published as an empty successful chunk"), Streamer->IsInitialAreaReady());
+    Streamer->RetryFailedLoads();
+    TestTrue(TEXT("Terminal corruption stops the retry loop"), Streamer->PendingLoads.IsEmpty());
+    return true;
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FV3DTransientChunkLifetimeTest,
     "V3DSimulator.Streaming.Memory.TransientBoundaryLifetime",

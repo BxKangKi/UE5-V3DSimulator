@@ -84,8 +84,22 @@ namespace
 FV3DWorldFogConfig::FV3DWorldFogConfig()
 {
     V3DFog::FPatch Rain, Snow;
-    Rain.Set(V3DFog::Density, .0015f); Rain.Set(V3DFog::ExtinctionScale, 1.1f);
-    Snow.Set(V3DFog::Density, .0025f); Snow.Set(V3DFog::ExtinctionScale, 1.3f);
+    Rain.Set(V3DFog::Density, .0020f);
+    Rain.Set(V3DFog::MaxOpacity, .42f);
+    Rain.Set(V3DFog::StartDistanceCm, 1500.f);
+    Rain.Set(V3DFog::ExtinctionScale, 1.0f);
+    Rain.Set(V3DFog::ColorR, .038f);
+    Rain.Set(V3DFog::ColorG, .048f);
+    Rain.Set(V3DFog::ColorB, .060f);
+
+    Snow.Set(V3DFog::Density, .0028f);
+    Snow.Set(V3DFog::MaxOpacity, .52f);
+    Snow.Set(V3DFog::StartDistanceCm, 1000.f);
+    Snow.Set(V3DFog::ExtinctionScale, 1.15f);
+    Snow.Set(V3DFog::ColorR, .075f);
+    Snow.Set(V3DFog::ColorG, .085f);
+    Snow.Set(V3DFog::ColorB, .098f);
+
     WeatherProfiles.Add(TEXT("clear"), V3DFog::FPatch());
     WeatherProfiles.Add(TEXT("rain"), Rain);
     WeatherProfiles.Add(TEXT("snow"), Snow);

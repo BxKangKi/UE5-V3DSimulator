@@ -160,9 +160,13 @@ void AWeaponProjectileActor::OnProjectileHit(UPrimitiveComponent* HitComponent, 
     const FVector ShotDirection = Velocity.IsNearlyZero() ? GetActorForwardVector() : Velocity.GetSafeNormal();
     UGameplayStatics::ApplyPointDamage(OtherActor, Damage, ShotDirection, Hit, CachedInstigatorController.Get(), this, nullptr);
 
-    if (IsValid(OtherComp) && OtherComp->IsSimulatingPhysics())
+    if (IsValid(OtherComp) && OtherComp->IsSimulatingPhysics() && FMath::IsFinite(ImpulseStrength) && ImpulseStrength > 0.0f)
     {
-        OtherComp->AddImpulseAtLocation(ShotDirection * ImpulseStrength, Hit.ImpactPoint, Hit.BoneName);
+        const FVector SafeImpulse = (ShotDirection.GetSafeNormal() * ImpulseStrength).GetClampedToMaxSize(2.5e6);
+        if (!SafeImpulse.ContainsNaN() && !Hit.ImpactPoint.ContainsNaN() && !SafeImpulse.IsNearlyZero())
+        {
+            OtherComp->AddImpulseAtLocation(SafeImpulse, Hit.ImpactPoint, Hit.BoneName);
+        }
     }
 
     Destroy();

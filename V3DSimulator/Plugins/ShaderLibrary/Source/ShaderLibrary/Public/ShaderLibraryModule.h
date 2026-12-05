@@ -13,5 +13,6 @@ public:
 private:
     void EnsureShaderLibraryParameters();
     FDelegateHandle PostEngineInitHandle;
+    class IConsoleObject* UpgradeMpcCommand = nullptr;
 #endif
 };

@@ -161,6 +161,7 @@ namespace WorldEnvManagerPrivate
 
 AWorldEnvManager::AWorldEnvManager()
 {
+    Tags.AddUnique(TEXT("WeatherIgnoreRoof"));
     RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
     RootComponent->SetMobility(EComponentMobility::Movable);
 
@@ -235,6 +236,7 @@ AWorldEnvManager::AWorldEnvManager()
     Skybox->SetEnableGravity(false);
     Skybox->SetCastShadow(false);
     Skybox->SetVisibleInRayTracing(false);
+    Skybox->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
     SkyLight = CreateDefaultSubobject<USkyLightComponent>(TEXT("SkyLight"));
     SkyLight->SetupAttachment(RootComponent);
@@ -256,6 +258,7 @@ void AWorldEnvManager::BeginPlay()
     {
         Skybox->SetCastShadow(false);
         Skybox->SetVisibleInRayTracing(false);
+        Skybox->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     }
 
     SubSystem = UGameManagerSubSystem::GetSubSystem(this);
@@ -444,6 +447,9 @@ void AWorldEnvManager::HandleEnvironmentAssetsReady()
     if (!Registry->ShaderLibraryMPC.IsNull())
     {
         ShaderLibraryMPC = Registry->ShaderLibraryMPC.Get();
+        LastAppliedSkyboxCloudEnabled = -1.f;
+        LastAppliedSkyboxCloudDensity = -1.f;
+        LastAppliedSkyboxCloudSpeed = -1.f;
     }
 
     // Components/UProperties above now own strong references to every asset we need. Releasing the
@@ -542,8 +548,15 @@ void AWorldEnvManager::InitializeRendering(UWorldData* InWorldData)
     FogProfilePollSeconds = 0.f;
     LastFogSunElevationSin = -999.0f;
     LastFogMoonElevationSin = -999.0f;
-    LastFogSunElevationSin = -999.0f;
-    LastFogMoonElevationSin = -999.0f;
+    CurrentCloudWeatherAlpha = 0.f;
+    LastAppliedCloudCoverage = -1.f;
+    LastAppliedCloudDensity = -1.f;
+    LastAppliedCloudOpacity = -1.f;
+    LastAppliedCloudTint = FLinearColor(-1.f, -1.f, -1.f, -1.f);
+    bCloudWeatherSnow = false;
+    LastAppliedSkyboxCloudEnabled = -1.f;
+    LastAppliedSkyboxCloudDensity = -1.f;
+    LastAppliedSkyboxCloudSpeed = -1.f;
     LastAppliedSunRadius = -1.0f;
     LastAppliedMoonRadius = -1.0f;
     bRenderingActive = true;
@@ -697,6 +710,7 @@ void AWorldEnvManager::ApplyCloudSettings()
     if (!bCloudEnabled)
     {
         DestroyCloudComponent();
+        UpdateCloudWeather(0.f);
         return;
     }
 
@@ -732,12 +746,12 @@ void AWorldEnvManager::ApplyCloudSettings()
 
     if (IsValid(CloudMID))
     {
-        // The parameter names are intentionally generic so different cloud materials can opt in.
-        CloudMID->SetScalarParameterValue(TEXT("Coverage"), Data->Cloud.Coverage);
-        CloudMID->SetScalarParameterValue(TEXT("Density"), Data->Cloud.Density);
-        CloudMID->SetScalarParameterValue(TEXT("Opacity"), Data->Cloud.Opacity);
         CloudMID->SetScalarParameterValue(TEXT("WindSpeed"), Data->Cloud.WindSpeed);
-        CloudMID->SetVectorParameterValue(TEXT("Tint"), Data->Cloud.Tint);
+        LastAppliedCloudCoverage = -1.f;
+        LastAppliedCloudDensity = -1.f;
+        LastAppliedCloudOpacity = -1.f;
+        LastAppliedCloudTint = FLinearColor(-1.f, -1.f, -1.f, -1.f);
+        UpdateCloudWeather(0.f);
     }
 }
 
@@ -821,6 +835,7 @@ void AWorldEnvManager::UpdateFromGameUpdate(float DeltaSeconds)
     // Cloud settings are applied when rendering/settings change, not redundantly every frame.
     UpdateSkyLighting();
     UpdateFogProfile(DeltaSeconds);
+    UpdateCloudWeather(DeltaSeconds);
     UpdateUnderwaterLightShafts();
 }
 
@@ -875,6 +890,134 @@ void AWorldEnvManager::UpdateFogProfile(float DeltaSeconds)
     LastFogSunElevationSin = CurrentSunElevationSin;
     LastFogMoonElevationSin = CurrentMoonElevationSin;
     bFogProfileApplied = true;
+}
+
+void AWorldEnvManager::UpdateCloudWeather(float DeltaSeconds)
+{
+    if (!bRenderingActive || !IsValid(Data)) return;
+    const FLevelCloudSettings& Cfg = Data->Cloud;
+    float TargetAlpha = 0.f;
+    bool bSnowWeather = false;
+    if (Cfg.bUseWeatherDefaults)
+    {
+        if (const UGameInstance* Instance = GetGameInstance())
+        {
+            if (const UWeatherSubsystem* WeatherSystem = Instance->GetSubsystem<UWeatherSubsystem>())
+            {
+                if (WeatherSystem->IsWeatherActive())
+                {
+                    const FString Preset = WeatherSystem->GetCurrentWeatherPreset();
+                    const bool bIsPrecip = !Preset.Equals(TEXT("clear"), ESearchCase::IgnoreCase);
+                    if (bIsPrecip)
+                    {
+                        bSnowWeather = Preset.Contains(TEXT("snow"), ESearchCase::IgnoreCase)
+                            || Preset.Contains(TEXT("blizzard"), ESearchCase::IgnoreCase);
+                        // Scale overcast coverage smoothly with precipitation intensity.
+                        const float PrecipIntensity = FMath::Clamp(WeatherSystem->GetCurrentWeatherIntensity(), 0.f, 1.f);
+                        TargetAlpha = FMath::Clamp(PrecipIntensity * 1.35f, 0.f, 1.f);
+                    }
+                }
+            }
+        }
+    }
+    const float Delta = FMath::IsFinite(DeltaSeconds) ? FMath::Max(0.f, DeltaSeconds) : 0.f;
+    const float Transition = FMath::Max(0.25f, Data->Fog.TransitionSeconds);
+    if (Delta <= 0.f)
+    {
+        CurrentCloudWeatherAlpha = TargetAlpha;
+        bCloudWeatherSnow = bSnowWeather;
+    }
+    else
+    {
+        const float Step = Delta / Transition;
+        CurrentCloudWeatherAlpha = FMath::FInterpConstantTo(CurrentCloudWeatherAlpha, TargetAlpha, 1.f, Step);
+        if (TargetAlpha > 0.f) bCloudWeatherSnow = bSnowWeather;
+    }
+
+    const float TargetCoverage = Cfg.bHasRainCoverageOverride ? Cfg.RainCoverage : 1.0f;
+    const float TargetDensity = Cfg.bHasRainDensityOverride ? Cfg.RainDensity : FMath::Max(Cfg.Density, 1.8f);
+    const float TargetOpacity = Cfg.bHasRainOpacityOverride ? Cfg.RainOpacity : FMath::Max(Cfg.Opacity, 1.0f);
+    const FLinearColor DefaultStormTint = bCloudWeatherSnow
+        ? FLinearColor(0.72f, 0.76f, 0.82f, 1.0f)
+        : FLinearColor(0.42f, 0.46f, 0.52f, 1.0f);
+    const FLinearColor TargetTint = Cfg.bHasRainTintOverride ? Cfg.RainTint : DefaultStormTint;
+
+    const float EffCoverage = FMath::Lerp(Cfg.Coverage, TargetCoverage, CurrentCloudWeatherAlpha);
+    const float EffDensity = FMath::Lerp(Cfg.Density, TargetDensity, CurrentCloudWeatherAlpha);
+    const float EffOpacity = FMath::Lerp(Cfg.Opacity, TargetOpacity, CurrentCloudWeatherAlpha);
+    const FLinearColor EffTint = FMath::Lerp(Cfg.Tint, TargetTint, CurrentCloudWeatherAlpha);
+
+    if (IsValid(CloudMID))
+    {
+        if (!FMath::IsNearlyEqual(EffCoverage, LastAppliedCloudCoverage, 0.001f))
+        {
+            CloudMID->SetScalarParameterValue(TEXT("Coverage"), EffCoverage);
+            LastAppliedCloudCoverage = EffCoverage;
+        }
+        if (!FMath::IsNearlyEqual(EffDensity, LastAppliedCloudDensity, 0.001f))
+        {
+            CloudMID->SetScalarParameterValue(TEXT("Density"), EffDensity);
+            LastAppliedCloudDensity = EffDensity;
+        }
+        if (!FMath::IsNearlyEqual(EffOpacity, LastAppliedCloudOpacity, 0.001f))
+        {
+            CloudMID->SetScalarParameterValue(TEXT("Opacity"), EffOpacity);
+            LastAppliedCloudOpacity = EffOpacity;
+        }
+        if (!EffTint.Equals(LastAppliedCloudTint, 0.002f))
+        {
+            CloudMID->SetVectorParameterValue(TEXT("Tint"), EffTint);
+            LastAppliedCloudTint = EffTint;
+        }
+    }
+
+    // Drive quality-independent Skybox Cloud parameters via ShaderLibrary MPC (and SkyMaterialInstances).
+    const UGameSettings* Setting = SubSystem.IsValid() ? SubSystem->GetGameSettings() : nullptr;
+    const float SkyboxEnabled = (!IsValid(Setting) || Setting->bSkyboxCloud) ? 1.0f : 0.0f;
+    const float SkyboxDensity = FMath::Lerp(1.0f, 3.0f, CurrentCloudWeatherAlpha);
+    const float SkyboxSpeed = FMath::IsFinite(Cfg.WindSpeed) ? FMath::Max(0.f, Cfg.WindSpeed) * 0.25f : 0.25f;
+    const bool bEnabledChanged = !FMath::IsNearlyEqual(SkyboxEnabled, LastAppliedSkyboxCloudEnabled, 0.001f);
+    const bool bDensityChanged = !FMath::IsNearlyEqual(SkyboxDensity, LastAppliedSkyboxCloudDensity, 0.005f);
+    const bool bSpeedChanged = !FMath::IsNearlyEqual(SkyboxSpeed, LastAppliedSkyboxCloudSpeed, 0.001f);
+    if (bEnabledChanged || bDensityChanged || bSpeedChanged)
+    {
+        const FLinearColor SkyStrength = FMath::Lerp(
+            FLinearColor(0.55f, 0.35f, 0.20f, 0.15f),
+            FLinearColor(1.0f, 0.90f, 0.75f, 0.65f),
+            CurrentCloudWeatherAlpha);
+
+        if (IsValid(ShaderLibraryMPC))
+        {
+            if (UWorld* World = GetWorld())
+            {
+                if (UMaterialParameterCollectionInstance* MPCInst = World->GetParameterCollectionInstance(ShaderLibraryMPC))
+                {
+                    if (bEnabledChanged) MPCInst->SetScalarParameterValue(TEXT("SkyboxCloudEnabled"), SkyboxEnabled);
+                    if (bDensityChanged)
+                    {
+                        MPCInst->SetScalarParameterValue(TEXT("SkyboxCloudDensity"), SkyboxDensity);
+                        MPCInst->SetVectorParameterValue(TEXT("SkyboxCloudStrength"), SkyStrength);
+                    }
+                    if (bSpeedChanged) MPCInst->SetScalarParameterValue(TEXT("SkyboxCloudSpeed"), SkyboxSpeed);
+                }
+            }
+        }
+
+        for (UMaterialInstanceDynamic* SkyMID : SkyMaterialInstances)
+        {
+            if (!IsValid(SkyMID)) continue;
+            if (bEnabledChanged) SkyMID->SetScalarParameterValue(TEXT("SkyboxCloudEnabled"), SkyboxEnabled);
+            if (bDensityChanged)
+            {
+                SkyMID->SetScalarParameterValue(TEXT("SkyboxCloudDensity"), SkyboxDensity);
+                SkyMID->SetVectorParameterValue(TEXT("SkyboxCloudStrength"), SkyStrength);
+            }
+            if (bSpeedChanged) SkyMID->SetScalarParameterValue(TEXT("SkyboxCloudSpeed"), SkyboxSpeed);
+        }
+        LastAppliedSkyboxCloudEnabled = SkyboxEnabled;
+        LastAppliedSkyboxCloudDensity = SkyboxDensity;
+        LastAppliedSkyboxCloudSpeed = SkyboxSpeed;
+    }
 }
 
 void AWorldEnvManager::UpdateSkyLighting()

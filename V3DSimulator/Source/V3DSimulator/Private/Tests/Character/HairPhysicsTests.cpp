@@ -38,12 +38,12 @@ bool FHairPhysicsMassAndIsolationTest::RunTest(const FString& Parameters)
     {
         if (Body == Head) continue;
         TestTrue(TEXT("Hair has an explicit mass override"), bool(Body->DefaultInstance.bOverrideMass));
-        TestTrue(TEXT("Each hair body is one gram"),
-            FMath::IsNearlyEqual(Body->DefaultInstance.GetMassOverride(), 0.001f, UE_SMALL_NUMBER));
+        TestTrue(TEXT("Each hair body uses Chaos-safe 150g mass override"),
+            FMath::IsNearlyEqual(Body->DefaultInstance.GetMassOverride(), 0.15f, UE_SMALL_NUMBER));
         TestEqual(TEXT("Linear drag is applied to every generated hair segment"),
-            Body->DefaultInstance.LinearDamping, 0.75f);
+            Body->DefaultInstance.LinearDamping, 1.1f);
         TestEqual(TEXT("Angular drag damps repeated swaying"),
-            Body->DefaultInstance.AngularDamping, 3.0f);
+            Body->DefaultInstance.AngularDamping, 8.5f);
         TestEqual(TEXT("Hair ignores physical world contacts"),
             Body->DefaultInstance.GetResponseToChannel(ECC_WorldStatic), ECR_Ignore);
         TestEqual(TEXT("Hair ignores character contacts"),

@@ -97,6 +97,11 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SettingData|World")
     bool bHeightFog = true;
 
+    /** Quality-independent Skybox Cloud toggle (not modified by Quality presets). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SettingData|World")
+    bool bSkyboxCloud = true;
+
+    /** Volumetric Cloud toggle (controlled by Quality presets and user settings). */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="SettingData|World")
     bool bCloud = true;
 

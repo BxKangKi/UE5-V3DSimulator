@@ -8,6 +8,8 @@
  */
 
 #include "Vehicle/VehiclePawn.h"
+#include "PhysicsEngine/BodyInstance.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 #include "Vehicle/V3DVehicleSuspensionPolicy.h"
 #include "Gravity/GravityFieldComponent.h"
 #include "Gravity/GravityFieldSubsystem.h"
@@ -355,6 +357,10 @@ void AVehiclePawn::OnRep_VehicleModelReplicationData()
 void AVehiclePawn::BeginPlay()
 {
     Super::BeginPlay();
+    ForEachComponent<UPrimitiveComponent>(false, [](UPrimitiveComponent* Comp)
+    {
+        if (IsValid(Comp)) Comp->SetReceivesDecals(false);
+    });
     // The runtime vehicle is tuned as an approximately one-ton car. Force the mass here so
     // older serialized/placed instances cannot keep an unintended lightweight value.
     VehicleMassKg = 1000.0f;
@@ -589,19 +595,29 @@ void AVehiclePawn::ApplyVehicleBodyPhysicsSettings()
         return;
     }
 
-    Body->SetMassOverrideInKg(NAME_None, FMath::Max(1.0f, VehicleMassKg), true);
+    const float SafeVehicleMassKg = FMath::IsFinite(VehicleMassKg)
+        ? FMath::Clamp(VehicleMassKg, 10.0f, 500000.0f)
+        : 1200.0f;
+    Body->SetMassOverrideInKg(NAME_None, SafeVehicleMassKg, true);
     Body->SetSimulatePhysics(true);
     Body->SetEnableGravity(true);
-    // Real aerodynamic drag and rolling resistance are computed explicitly; keep Chaos linear damping
-    // minimal so the chassis neither floats in free-fall nor loses huge power on mild slopes.
-    Body->SetLinearDamping(0.025f);
-    Body->SetAngularDamping(1.8f);
+    // Native damping is evaluated by the solver without another game-thread feedback loop.
+    // It supplements the wheel controller; it cannot guarantee stability for every collision.
+    const UPhysicsSettings* BodyPhysSettings = UPhysicsSettings::Get();
+    const bool bBodyAsyncPhysics = BodyPhysSettings && BodyPhysSettings->bTickPhysicsAsync;
+    Body->SetLinearDamping(bBodyAsyncPhysics ? 0.04f : 0.025f);
+    Body->SetAngularDamping(bBodyAsyncPhysics ? 0.85f : 1.4f);
     // Align CoM laterally to the wheel-track centerline so asymmetric body geometry (mirrors/exhausts)
     // cannot induce a constant leftward/rightward yaw drift while driving straight.
     const float CenterOfMassZ = FMath::Clamp(-BodyExtent.Z * 0.55f, -75.0f, -18.0f);
     const float SafeTrackCenterY = FMath::IsFinite(WheelTrackCenterY) ? WheelTrackCenterY : 0.0f;
     Body->SetCenterOfMass(FVector(4.0f, SafeTrackCenterY, CenterOfMassZ), NAME_None);
-    Body->SetPhysicsMaxAngularVelocityInRadians(FMath::Max(0.5f, MaxAngularVelocityRadians), false);
+    Body->SetPhysicsMaxAngularVelocityInRadians(FMath::Clamp(MaxAngularVelocityRadians, 0.5f, 20.0f), false);
+    // Cap Chaos collision depenetration speed to prevent NaN AccumulatedImpulse during high-speed impacts.
+    if (FBodyInstance* ChassisBody = Body->GetBodyInstance())
+    {
+        ChassisBody->SetMaxDepenetrationVelocity(600.0f);
+    }
 }
 
 
@@ -612,43 +628,26 @@ void AVehiclePawn::RunVehiclePhysicsSteps(float DeltaSeconds)
         return;
     }
 
-    // Keep the total simulated time instead of dropping long frames. The step size is bounded so
-    // tire/suspension smoothing, input smoothing, and impulse integration see the same seconds in
-    // normal Tick and in Chaos async physics tick.
-    // Chaos already substeps rigid-body integration internally. Running multiple game-thread
-    // passes over the same unchanged BodyTransform caused discontinuous impulse jolts on
-    // frame-time fluctuations. Clamp dt to 1/30s and execute one clean step per tick.
-    const float SafeDeltaSeconds = FMath::Clamp(DeltaSeconds, 0.0f, 1.0f / 30.0f);
-    if (SafeDeltaSeconds > KINDA_SMALL_NUMBER)
-    {
-        StepVehiclePhysics(SafeDeltaSeconds);
-    }
+    // Evaluate once against the published physics state. Repeating game-thread passes would
+    // reuse the same transform, whereas Chaos itself owns integration and force sub-stepping.
+    // Keep the actual sample interval for the controller; force application never scales by dt.
+    StepVehiclePhysics(DeltaSeconds);
 }
 
 void AVehiclePawn::StepVehiclePhysics(float DeltaSeconds)
 {
-    const float SafeStepSeconds = FMath::Clamp(DeltaSeconds, 0.001f, 0.05f);
-    if (SafeStepSeconds <= 0.0f)
+    if (!FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0.0f)
     {
         return;
     }
-
-    // All physics-side vehicle work comes through this function. Forces and torques are converted
-    // to impulses with this exact step delta, so the total impulse over one real second is independent
-    // of game-frame rate and of whether Chaos async physics tick is enabled.
-    CurrentVehiclePhysicsStepSeconds = SafeStepSeconds;
-
+    const float SafeStepSeconds = FMath::Min(DeltaSeconds, VehiclePhysicsMaxCatchUpSeconds);
     if (!bSkipVehicleInputSmoothingForCurrentRun)
     {
         UpdateVehicleInputSmoothing(SafeStepSeconds);
     }
-
-    {
-        ApplySuspensionAndDrive(SafeStepSeconds);
-    }
-
-    CurrentVehiclePhysicsStepSeconds = 0.0f;
+    ApplySuspensionAndDrive(SafeStepSeconds);
 }
+
 
 void AVehiclePawn::UpdateVehicleInputSmoothing(float DeltaSeconds)
 {
@@ -672,7 +671,12 @@ void AVehiclePawn::UpdateVehicleInputSmoothing(float DeltaSeconds)
     const FVector BodyVelocity = IsValid(Body) ? Body->GetPhysicsLinearVelocity() : FVector::ZeroVector;
     const float AbsForwardSpeed = FMath::Abs(FVector::DotProduct(BodyVelocity, BodyForward));
     const float SpeedAlpha = FMathHelper::Saturate(AbsForwardSpeed / FMath::Max(100.0f, SteeringSpeedForFullAssist));
-    const float SpeedRateScale = FMath::Lerp(1.0f, 1.0f - FMath::Clamp(SteeringInputSpeedDamping, 0.0f, 1.0f), SpeedAlpha);
+    const float HighSpeedDamping = FMath::Clamp(SteeringInputSpeedDamping, 0.0f, 0.72f);
+    // GTA/racing steering feel: nimble turn-in at low speed (1.18x), progressively damped turn-in
+    // at highway speed (down to 0.38x) while keeping self-centering caster return crisp.
+    const float LowSpeedAgilityAlpha = 1.0f - FMath::Clamp(AbsForwardSpeed / 450.0f, 0.0f, 1.0f);
+    const float TurnInRateScale = FMath::Lerp(1.0f, FMath::Min(0.38f, 1.0f - HighSpeedDamping), SpeedAlpha)
+        * FMath::Lerp(1.0f, 1.18f, LowSpeedAgilityAlpha);
 
     const bool bReturningTowardCenter = FMath::Abs(CurvedSteeringTarget) < FMath::Abs(SmoothedSteeringInput)
         && (FMath::IsNearlyZero(CurvedSteeringTarget, 0.001f)
@@ -686,12 +690,13 @@ void AVehiclePawn::UpdateVehicleInputSmoothing(float DeltaSeconds)
         // Crossing center is intentionally slower than snapping from left lock to right lock.
         SteeringRate = FMath::Min(SteeringRate, FMath::Max(0.1f, SteeringInputRiseRate) * 0.75f);
     }
+    const float EffectiveRateScale = bReturningTowardCenter ? FMath::Lerp(1.0f, 0.85f, SpeedAlpha) : TurnInRateScale;
 
     SmoothedSteeringInput = FMath::FInterpConstantTo(
         SmoothedSteeringInput,
         CurvedSteeringTarget,
         SafeDeltaSeconds,
-        FMath::Max(0.1f, SteeringRate * SpeedRateScale));
+        FMath::Max(0.1f, SteeringRate * EffectiveRateScale));
     if (FMath::Abs(ClampedSteeringTarget) < 0.005f && FMath::Abs(SmoothedSteeringInput) < 0.005f)
     {
         SmoothedSteeringInput = 0.0f;
@@ -740,7 +745,10 @@ AVehiclePawn::FVehicleParallelControlOutput AVehiclePawn::CalculateParallelContr
     const FVector BodyForward = Input.BodyForward.GetSafeNormal();
     const float AbsForwardSpeed = FMath::Abs(FVector::DotProduct(Input.BodyVelocity, BodyForward));
     const float SpeedAlpha = FMath::Clamp(AbsForwardSpeed / FMath::Max(100.0f, Input.SteeringSpeedForFullAssist), 0.0f, 1.0f);
-    const float SpeedRateScale = FMath::Lerp(1.0f, 1.0f - FMath::Clamp(Input.SteeringInputSpeedDamping, 0.0f, 1.0f), SpeedAlpha);
+    const float HighSpeedDamping = FMath::Clamp(Input.SteeringInputSpeedDamping, 0.0f, 0.72f);
+    const float LowSpeedAgilityAlpha = 1.0f - FMath::Clamp(AbsForwardSpeed / 450.0f, 0.0f, 1.0f);
+    const float TurnInRateScale = FMath::Lerp(1.0f, FMath::Min(0.38f, 1.0f - HighSpeedDamping), SpeedAlpha)
+        * FMath::Lerp(1.0f, 1.18f, LowSpeedAgilityAlpha);
 
     const bool bReturningTowardCenter = FMath::Abs(CurvedSteeringTarget) < FMath::Abs(Input.SmoothedSteeringInput)
         && (FMath::IsNearlyZero(CurvedSteeringTarget, 0.001f)
@@ -753,12 +761,13 @@ AVehiclePawn::FVehicleParallelControlOutput AVehiclePawn::CalculateParallelContr
     {
         SteeringRate = FMath::Min(SteeringRate, FMath::Max(0.1f, Input.SteeringInputRiseRate) * 0.75f);
     }
+    const float EffectiveRateScale = bReturningTowardCenter ? FMath::Lerp(1.0f, 0.85f, SpeedAlpha) : TurnInRateScale;
 
     Output.SmoothedSteeringInput = FMath::FInterpConstantTo(
         Input.SmoothedSteeringInput,
         CurvedSteeringTarget,
         SafeDeltaSeconds,
-        FMath::Max(0.1f, SteeringRate * SpeedRateScale));
+        FMath::Max(0.1f, SteeringRate * EffectiveRateScale));
     if (FMath::Abs(ClampedSteeringTarget) < 0.005f && FMath::Abs(Output.SmoothedSteeringInput) < 0.005f)
     {
         Output.SmoothedSteeringInput = 0.0f;
@@ -790,13 +799,12 @@ void AVehiclePawn::UpdateVehicleFromSubSystem(float DeltaSeconds)
         return;
     }
 
-    const float SafeFrameDeltaTime = FMath::Clamp(DeltaSeconds, 0.0f, VehiclePhysicsMaxCatchUpSeconds);
+    const float SafeFrameDeltaTime = FMath::IsFinite(DeltaSeconds)
+        ? FMath::Clamp(DeltaSeconds, 0.0f, VehiclePhysicsMaxCatchUpSeconds) : 0.0f;
     if (SafeFrameDeltaTime <= 0.0f || !IsValid(Body))
     {
         return;
     }
-
-    bAsyncPhysicsTickEnabled = false;
 
     if (VehicleType == EModelVehicleType::Train)
     {
@@ -804,6 +812,8 @@ void AVehiclePawn::UpdateVehicleFromSubSystem(float DeltaSeconds)
         UpdateTrainWheelVisuals(SafeFrameDeltaTime);
         return;
     }
+
+    bAsyncPhysicsTickEnabled = false;
 
     {
         struct FScopedBoolOverride
@@ -828,6 +838,66 @@ void AVehiclePawn::UpdateVehicleFromSubSystem(float DeltaSeconds)
     }
 
     UpdateWheelVisuals(SafeFrameDeltaTime);
+}
+
+bool AVehiclePawn::BuildAsyncStepSnapshot(float DeltaSeconds, FVehicleAsyncStepSnapshot& OutSnapshot)
+{
+    OutSnapshot = FVehicleAsyncStepSnapshot();
+    if (!ShouldUpdateVehicleSimulation())
+    {
+        return false;
+    }
+
+    if (UMultiplayerWorldSubSystem::ShouldUseClientRenderOnlyStreaming(this) && !HasAuthority())
+    {
+        return false;
+    }
+
+    const float SafeFrameDeltaTime = FMath::IsFinite(DeltaSeconds)
+        ? FMath::Clamp(DeltaSeconds, 0.0f, VehiclePhysicsMaxCatchUpSeconds) : 0.0f;
+    if (SafeFrameDeltaTime <= 0.0f || !IsValid(Body))
+    {
+        return false;
+    }
+
+    if (VehicleType == EModelVehicleType::Train)
+    {
+        UpdateTrainSimulation(SafeFrameDeltaTime);
+        UpdateTrainWheelVisuals(SafeFrameDeltaTime);
+        return false;
+    }
+
+    if (!Body->IsSimulatingPhysics())
+    {
+        UpdateWheelVisuals(SafeFrameDeltaTime);
+        return false;
+    }
+
+    bAsyncPhysicsTickEnabled = false;
+    PendingAsyncSnapshot = FVehicleAsyncStepSnapshot();
+    PendingAsyncSnapshot.PhysicsObject = Body->GetPhysicsObjectByName(NAME_None);
+
+    {
+        const bool bPrevSkipSmoothing = bSkipVehicleInputSmoothingForCurrentRun;
+        const bool bPrevCaptureAsync = bCaptureAsyncSnapshotForCurrentRun;
+        bSkipVehicleInputSmoothingForCurrentRun = true;
+        bCaptureAsyncSnapshotForCurrentRun = (PendingAsyncSnapshot.PhysicsObject != nullptr);
+        RunVehiclePhysicsSteps(SafeFrameDeltaTime);
+        bCaptureAsyncSnapshotForCurrentRun = bPrevCaptureAsync;
+        bSkipVehicleInputSmoothingForCurrentRun = bPrevSkipSmoothing;
+    }
+
+    UpdateWheelVisuals(SafeFrameDeltaTime);
+
+    if (PendingAsyncSnapshot.bValid && PendingAsyncSnapshot.PhysicsObject != nullptr)
+    {
+        OutSnapshot = MoveTemp(PendingAsyncSnapshot);
+        PendingAsyncSnapshot = FVehicleAsyncStepSnapshot();
+        return true;
+    }
+
+    PendingAsyncSnapshot = FVehicleAsyncStepSnapshot();
+    return false;
 }
 
 
@@ -2431,9 +2501,13 @@ void AVehiclePawn::ExitVehicle()
         const bool bExitIntoWater = IsVehicleExitLocationInWater(this, SafeExitLocation, ExitCapsuleHalfHeight, ExitWaterLevel);
 
         // Capture the vehicle's true linear velocity before detaching so exiting a moving vehicle
-        // conserves real-world momentum instead of snapping the player to zero speed.
-        const FVector VehicleExitVelocity = IsValid(Body) ? Body->GetPhysicsLinearVelocity() : GetVelocity();
-        const FVector SafeExitVelocity = VehicleExitVelocity.ContainsNaN() ? FVector::ZeroVector : VehicleExitVelocity;
+        // conserves real-world momentum at the exact instant of exit (capped to character anti-tunnel speed).
+        const FVector RawVehicleExitVelocity = (IsValid(Body) && Body->IsSimulatingPhysics())
+            ? Body->GetPhysicsLinearVelocity()
+            : GetVelocity();
+        const FVector SafeExitVelocity = RawVehicleExitVelocity.ContainsNaN()
+            ? FVector::ZeroVector
+            : RawVehicleExitVelocity.GetClampedToMaxSize(12000.0);
 
         StoredPawn->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
         StoredPawn->SetActorLocationAndRotation(SafeExitLocation, SafeExitRotation, false, nullptr, ETeleportType::TeleportPhysics);
@@ -2453,11 +2527,31 @@ void AVehiclePawn::ExitVehicle()
             {
                 if (UCharacterMovementComponent* Movement = ExitingCharacter->GetCharacterMovement())
                 {
-                    if (!bExitIntoWater && SafeExitVelocity.SizeSquared2D() > FMath::Square(320.0))
+                    FVector LaunchVelocity = SafeExitVelocity;
+                    const float ExitSpeed2D = static_cast<float>(SafeExitVelocity.Size2D());
+                    if (!bExitIntoWater)
                     {
-                        Movement->SetMovementMode(MOVE_Falling);
+                        // Give a subtle ground-clearance lift when exiting a moving vehicle so
+                        // CharacterMovement does not immediately brake momentum via ground friction on tick 0.
+                        if (ExitSpeed2D > 120.0f)
+                        {
+                            const FVector GravityUp = GetGravityUp();
+                            const float UpComp = static_cast<float>(FVector::DotProduct(LaunchVelocity, GravityUp));
+                            const float MinClearanceLift = FMath::Clamp(ExitSpeed2D * 0.14f, 65.0f, 180.0f);
+                            if (UpComp < MinClearanceLift)
+                            {
+                                LaunchVelocity += GravityUp * (MinClearanceLift - UpComp);
+                            }
+                            Movement->SetMovementMode(MOVE_Falling);
+                        }
+                        else if (Movement->MovementMode == MOVE_None)
+                        {
+                            Movement->SetMovementMode(MOVE_Walking);
+                        }
+                        ExitingCharacter->LaunchCharacter(LaunchVelocity, true, true);
                     }
-                    Movement->Velocity = SafeExitVelocity;
+                    Movement->Velocity = LaunchVelocity;
+                    Movement->UpdateComponentVelocity();
                 }
             }
             else if (UPrimitiveComponent* RootPrim = Cast<UPrimitiveComponent>(StoredPawn->GetRootComponent());
@@ -2716,44 +2810,53 @@ bool AVehiclePawn::FindSafeExitTransform(APawn* PawnToExit, FVector& OutLocation
 
 void AVehiclePawn::AddVehicleForce(const FVector& Force)
 {
-    if (!IsValid(Body) || Force.ContainsNaN() || Force.IsNearlyZero(1.0f))
+    if (!IsValid(Body) || !Body->IsSimulatingPhysics() || Force.ContainsNaN() || Force.IsNearlyZero(1.0f))
     {
         return;
     }
-
-    const float StepSeconds = CurrentVehiclePhysicsStepSeconds > 0.0f
-        ? CurrentVehiclePhysicsStepSeconds
-        : FMath::Clamp(GetWorld() ? GetWorld()->GetDeltaSeconds() : MaxVehiclePhysicsSubstepSeconds, 0.001f, 0.05f);
-
-    Body->AddImpulse(Force * StepSeconds, NAME_None, false);
+    const FVector ClampedForce = Force.GetClampedToMaxSize(1.0e9);
+    if (bCaptureAsyncSnapshotForCurrentRun)
+    {
+        PendingAsyncSnapshot.ExtraWorldForce += ClampedForce;
+        return;
+    }
+    Body->AddForce(ClampedForce, NAME_None, false);
 }
 
 void AVehiclePawn::AddVehicleForceAtLocation(const FVector& Force, const FVector& Location)
 {
-    if (!IsValid(Body) || Force.ContainsNaN() || Location.ContainsNaN() || Force.IsNearlyZero(1.0f))
+    if (!IsValid(Body) || !Body->IsSimulatingPhysics() || Force.ContainsNaN() || Location.ContainsNaN()
+        || Force.IsNearlyZero(1.0f) || Location.SizeSquared() > 1.0e18)
     {
         return;
     }
-
-    const float StepSeconds = CurrentVehiclePhysicsStepSeconds > 0.0f
-        ? CurrentVehiclePhysicsStepSeconds
-        : FMath::Clamp(GetWorld() ? GetWorld()->GetDeltaSeconds() : MaxVehiclePhysicsSubstepSeconds, 0.001f, 0.05f);
-
-    Body->AddImpulseAtLocation(Force * StepSeconds, Location);
+    const FVector ClampedForce = Force.GetClampedToMaxSize(1.0e9);
+    if (bCaptureAsyncSnapshotForCurrentRun)
+    {
+        PendingAsyncSnapshot.ExtraWorldForce += ClampedForce;
+        const FVector CoM = Body->GetCenterOfMass();
+        if (!CoM.ContainsNaN())
+        {
+            PendingAsyncSnapshot.ExtraWorldTorque += FVector::CrossProduct(Location - CoM, ClampedForce);
+        }
+        return;
+    }
+    Body->AddForceAtLocation(ClampedForce, Location, NAME_None);
 }
 
 void AVehiclePawn::AddVehicleTorqueInRadians(const FVector& Torque)
 {
-    if (!IsValid(Body) || Torque.ContainsNaN() || Torque.IsNearlyZero(1.0f))
+    if (!IsValid(Body) || !Body->IsSimulatingPhysics() || Torque.ContainsNaN() || Torque.IsNearlyZero(1.0f))
     {
         return;
     }
-
-    const float StepSeconds = CurrentVehiclePhysicsStepSeconds > 0.0f
-        ? CurrentVehiclePhysicsStepSeconds
-        : FMath::Clamp(GetWorld() ? GetWorld()->GetDeltaSeconds() : MaxVehiclePhysicsSubstepSeconds, 0.001f, 0.05f);
-
-    Body->AddAngularImpulseInRadians(Torque * StepSeconds, NAME_None, false);
+    const FVector ClampedTorque = Torque.GetClampedToMaxSize(1.0e10);
+    if (bCaptureAsyncSnapshotForCurrentRun)
+    {
+        PendingAsyncSnapshot.ExtraWorldTorque += ClampedTorque;
+        return;
+    }
+    Body->AddTorqueInRadians(ClampedTorque, NAME_None, false);
 }
 
 void AVehiclePawn::ApplyChassisClearanceProtection(UWorld* World, const FTransform& BodyTransform, const FCollisionQueryParams& QueryParams)
@@ -2920,13 +3023,19 @@ float AVehiclePawn::UpdateAutomaticTransmission(
         TorqueCurveAlpha = FMath::Lerp(1.0f, 0.86f, (NormalizedRPM - 0.82f) / 0.18f);
     }
 
-    // Normalize against a mid-gear reference ratio (3rd gear ~ 1.62) so low gears multiply torque
-    // strongly for hill climbs and acceleration while high gears cruise smoothly to top speed.
+    // Normalize gear ratio so flat-ground launches feel smooth and progressive (avoiding abrupt
+    // wheelspin/surge), while uphill climbs still receive full low-gear torque multiplication.
     const int32 ActiveGearIndex = FMath::Clamp(CurrentGear - 1, 0, NumForwardGears - 1);
     const float ActiveRatio = FMath::Max(0.25f, GearRatios[ActiveGearIndex]);
-    constexpr float ReferenceGearRatio = 1.62f;
-    const float RatioMultiplier = FMath::Clamp(ActiveRatio / ReferenceGearRatio, 0.55f, 2.35f);
-    return RatioMultiplier * TorqueCurveAlpha;
+    constexpr float ReferenceGearRatio = 2.15f;
+    const float HillBoostAlpha = FMath::Clamp((UphillGrade - 0.03f) / 0.12f, 0.0f, 1.0f);
+    const float MaxFlatOrHillRatio = FMath::Lerp(1.28f, 1.95f, HillBoostAlpha);
+    const float RatioMultiplier = FMath::Clamp(ActiveRatio / ReferenceGearRatio, 0.55f, MaxFlatOrHillRatio);
+
+    // Progressive standstill launch ramp on flat roads (bypassed proportionally on hills).
+    const float FlatLaunchRamp = FMath::Lerp(0.42f, 1.0f, FMath::Clamp(AbsSpeed / 520.0f, 0.0f, 1.0f));
+    const float EffectiveLaunchRamp = FMath::Lerp(FlatLaunchRamp, 1.0f, HillBoostAlpha);
+    return RatioMultiplier * TorqueCurveAlpha * EffectiveLaunchRamp;
 }
 
 void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
@@ -2946,10 +3055,43 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
     const float ForceControlDeltaSeconds = FMath::Clamp(DeltaSeconds, 0.001f, FMath::Clamp(MaxWheelForceControlDeltaSeconds, 0.004f, 0.05f));
 
     const FTransform BodyTransform = Body->GetComponentTransform();
+    if (BodyTransform.ContainsNaN())
+    {
+        return;
+    }
     const FVector Up = Body->GetUpVector().GetSafeNormal();
     const FVector Forward = Body->GetForwardVector().GetSafeNormal();
-    const FVector BodyVelocity = Body->GetPhysicsLinearVelocity();
-    const FVector AngularVelocity = Body->GetPhysicsAngularVelocityInRadians();
+    if (Up.ContainsNaN() || Forward.ContainsNaN() || Up.IsNearlyZero() || Forward.IsNearlyZero())
+    {
+        return;
+    }
+    // Reject invalid state and bound speed before computing wheel/tire forces. This is a
+    // numerical guard, not a replacement for Chaos collision detection or an error-free guarantee.
+    constexpr double UnifiedGlobalMaxSpeed = 12000.0;
+    FVector BodyVelocity = Body->GetPhysicsLinearVelocity();
+    bool bVehicleVelCorrected = false;
+    if (BodyVelocity.ContainsNaN())
+    {
+        BodyVelocity = FVector::ZeroVector;
+        bVehicleVelCorrected = true;
+    }
+    else if (BodyVelocity.SizeSquared() > (UnifiedGlobalMaxSpeed * UnifiedGlobalMaxSpeed))
+    {
+        BodyVelocity = BodyVelocity.GetClampedToMaxSize(UnifiedGlobalMaxSpeed);
+        bVehicleVelCorrected = true;
+    }
+
+
+    if (bVehicleVelCorrected)
+    {
+        Body->SetPhysicsLinearVelocity(BodyVelocity);
+    }
+    FVector AngularVelocity = Body->GetPhysicsAngularVelocityInRadians();
+    if (AngularVelocity.ContainsNaN() || AngularVelocity.SizeSquared() > 900.0) // > 30 rad/s
+    {
+        AngularVelocity = AngularVelocity.ContainsNaN() ? FVector::ZeroVector : AngularVelocity.GetClampedToMaxSize(30.0);
+        Body->SetPhysicsAngularVelocityInRadians(AngularVelocity);
+    }
     const float BodyForwardSpeed = FVector::DotProduct(BodyVelocity, Forward);
     const float AbsBodyForwardSpeed = FMath::Abs(BodyForwardSpeed);
     const float MassScale = GetVehicleMassScale();
@@ -2962,16 +3104,35 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
     WheelSuspensionForces.SetNum(WheelOffsets.Num());
     WheelLateralForces.SetNum(WheelOffsets.Num());
 
+    const UPhysicsSettings* DrivePhysSettings = UPhysicsSettings::Get();
+    const bool bAsyncPhysics = DrivePhysSettings && DrivePhysSettings->bTickPhysicsAsync;
+    // A conservative feedback horizon covers the render sample and async state publication lag.
+    // It changes controller gains only; Chaos still integrates force using its own timestep.
+    const float AsyncStepSeconds = (bAsyncPhysics && FMath::IsFinite(DrivePhysSettings->AsyncFixedTimeStepSize))
+        ? FMath::Clamp(DrivePhysSettings->AsyncFixedTimeStepSize, 0.001f, 0.1f) : 0.0f;
+    const float SuspensionFeedbackSeconds = bAsyncPhysics
+        ? FMath::Min(1.0f, 2.0f * FMath::Max(DeltaSeconds, AsyncStepSeconds))
+        : DeltaSeconds;
+
+
+    int32 PreviouslyGroundedCount = 0;
+    for (const bool bWasG : WheelGrounded)
+    {
+        PreviouslyGroundedCount += bWasG ? 1 : 0;
+    }
+
     FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(VehicleSuspensionTrace), false, this);
     QueryParams.AddIgnoredActor(this);
 
+    // Under Async Physics, skip bottom-out chassis push points while wheels are already supporting
+    // the car so the 5 bottom points never fight the 4 wheel springs and cause chassis vibration.
+    if (!bAsyncPhysics || PreviouslyGroundedCount < 2)
     {
         ApplyChassisClearanceProtection(World, BodyTransform, QueryParams);
     }
 
-    // Center clearance guard: only lifts when the chassis is actually below the intended ride height.
-    // It is deliberately capped below suspension capacity so it prevents scraping without making the car float.
-    if (MaxChassisAntiGroundStickForce > 0.0f && ChassisAntiGroundStickStrength > 0.0f)
+    // Center clearance guard: only lifts when fewer than 2 wheels support the chassis (prevents fighting grounded springs).
+    if (PreviouslyGroundedCount < 2 && MaxChassisAntiGroundStickForce > 0.0f && ChassisAntiGroundStickStrength > 0.0f)
     {
         const FVector BodyLocation = Body->GetComponentLocation();
         // The center guard is also a bottom-out bump-stop, not a ride-height controller.
@@ -3013,6 +3174,7 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         FVector WheelForward = FVector::ForwardVector;
         FVector WheelRight = FVector::RightVector;
         FVector ImpactNormal = FVector::UpVector;
+        FVector GroundVelocity = FVector::ZeroVector;
         bool bGrounded = false;
         bool bHasRoadTrace = false;
         bool bFront = false;
@@ -3025,7 +3187,8 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         float LateralSpeed = 0.0f;
     };
 
-    TArray<FVehicleWheelState> WheelStates;
+    // Inline allocator eliminates per-step heap allocations on the physics hot path.
+    TArray<FVehicleWheelState, TInlineAllocator<16>> WheelStates;
     WheelStates.SetNum(WheelOffsets.Num());
 
     float FrontMostWheelX = WheelOffsets.Num() > 0 ? WheelOffsets[0].X : 0.0f;
@@ -3038,23 +3201,29 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
     const float AxleSplitX = (FrontMostWheelX + RearMostWheelX) * 0.5f;
     const float Wheelbase = FMath::Max(80.0f, FrontMostWheelX - RearMostWheelX);
 
-    const float SteeringSpeedAlphaRaw = FMath::Clamp(AbsBodyForwardSpeed / FMath::Max(100.0f, SteeringSpeedForFullAssist), 0.0f, 1.0f);
-    const float SteeringSpeedAlpha = SteeringSpeedAlphaRaw * SteeringSpeedAlphaRaw * (3.0f - 2.0f * SteeringSpeedAlphaRaw);
-    // Preserve deliberate steering authority at speed. Older JSON templates commonly contained a
-    // very small HighSpeedSteeringAngleDegrees value; the v3 authority scale upgrades those files
-    // without rewriting them and still caps the result at the low-speed steering lock.
-    const float HighSpeedSteeringAuthority = FMath::Clamp(
-        HighSpeedSteeringAuthorityScale,
-        0.75f,
-        1.10f);
+    // GTA / racing-sim speed-sensitive steering law:
+    // 1. Preserve full nimble lock below ~380 cm/s for crisp parking & city turns.
+    // 2. Apply real lateral-G Ackermann envelope: delta_max(v) = atan(Wheelbase * a_lat_max / v^2),
+    //    so steering angle flexes smoothly with speed and never snaps violently at highway speeds.
+    const float SafeMaxSteerDeg = FMath::Max(1.0f, MaxSteeringAngleDegrees);
+    const float HighSpeedSteeringAuthority = FMath::Clamp(HighSpeedSteeringAuthorityScale, 0.75f, 1.10f);
     const float EffectiveHighSpeedSteeringDegrees = FMath::Clamp(
         HighSpeedSteeringAngleDegrees * HighSpeedSteeringAuthority,
         1.0f,
-        FMath::Max(1.0f, MaxSteeringAngleDegrees));
-    const float EffectiveMaxSteeringDegrees = FMath::Lerp(
-        MaxSteeringAngleDegrees,
-        EffectiveHighSpeedSteeringDegrees,
-        SteeringSpeedAlpha);
+        SafeMaxSteerDeg);
+    const float CharSpeed = FMath::Max(480.0f, SteeringSpeedForFullAssist * 0.42f);
+    const float EffectiveSpeedAboveIdle = FMath::Max(0.0f, AbsBodyForwardSpeed - 220.0f);
+    const float InvSpeedCurve = 1.0f / (1.0f + FMath::Square(EffectiveSpeedAboveIdle / CharSpeed));
+    const float SteeringSpeedAlpha = FMath::Clamp(1.0f - InvSpeedCurve, 0.0f, 1.0f);
+    const float JsonSteerEnvelopeDeg = FMath::Lerp(SafeMaxSteerDeg, EffectiveHighSpeedSteeringDegrees, SteeringSpeedAlpha);
+    // Lateral-G physical steering envelope (~0.92g = 900 cm/s^2) prevents excessive slip angles at high speed.
+    constexpr float MaxLateralAccelCmPerSecSq = 900.0f;
+    const float ClampedSpeedSq = FMath::Max(AbsBodyForwardSpeed * AbsBodyForwardSpeed, 260.0f * 260.0f);
+    const float PhysicalSteerLimitDeg = FMath::RadiansToDegrees(FMath::Atan((Wheelbase * MaxLateralAccelCmPerSecSq) / ClampedSpeedSq));
+    const float EffectiveMaxSteeringDegrees = FMath::Clamp(
+        FMath::Min(JsonSteerEnvelopeDeg, PhysicalSteerLimitDeg),
+        FMath::Min(2.4f, SafeMaxSteerDeg),
+        SafeMaxSteerDeg);
     const float BaseSteeringAngle = FMath::DegreesToRadians(EffectiveMaxSteeringDegrees * SmoothedSteeringInput);
     const float HighSpeedGripAlphaRaw = FMath::Clamp(AbsBodyForwardSpeed / FMath::Max(100.0f, HighSpeedLateralGripSpeed), 0.0f, 1.0f);
     const float HighSpeedGripAlpha = HighSpeedGripAlphaRaw * HighSpeedGripAlphaRaw * (3.0f - 2.0f * HighSpeedGripAlphaRaw);
@@ -3205,8 +3374,23 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         const float ForceSpringLength = RawSpringLength;
         const float Compression = FMath::Max(0.0f, MaxSpringLength - ForceSpringLength);
         const FVector SuspensionPointVelocity = Body->GetPhysicsLinearVelocityAtPoint(MountWorld);
-        const float UpwardSpeedAtMount = FVector::DotProduct(SuspensionPointVelocity, Up);
-        const FVector HorizontalSuspensionPointVelocity = FVector::VectorPlaneProject(SuspensionPointVelocity, GravityUp);
+        // Use velocity relative to the contact surface, including moving platforms. Projecting
+        // onto the road normal also removes uphill/downhill motion without a one-sided ramp hack.
+        FVector GroundVelocity = FVector::ZeroVector;
+        if (const UPrimitiveComponent* GroundComponent = Hit.GetComponent(); IsValid(GroundComponent))
+        {
+            GroundVelocity = GroundComponent->IsSimulatingPhysics()
+                ? GroundComponent->GetPhysicsLinearVelocityAtPoint(Hit.ImpactPoint)
+                : GroundComponent->GetComponentVelocity();
+            if (GroundVelocity.ContainsNaN())
+            {
+                GroundVelocity = FVector::ZeroVector;
+            }
+        }
+        WheelState.GroundVelocity = GroundVelocity;
+        const FVector RelativeSuspensionPointVelocity = SuspensionPointVelocity - GroundVelocity;
+        const float UpwardSpeedAtMount = FVector::DotProduct(RelativeSuspensionPointVelocity, Up);
+        const FVector HorizontalSuspensionPointVelocity = FVector::VectorPlaneProject(RelativeSuspensionPointVelocity, GravityUp);
         const float HitNormalZForRebound = FMath::Clamp(FVector::DotProduct(HitNormal, GravityUp), 0.20f, 1.0f);
         const float WheelPlaneFollowUpSpeed = FMath::Max(
             0.0f,
@@ -3216,19 +3400,22 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
             FMath::Max(0.0f, GroundedReboundSpeedThreshold),
             WheelPlaneFollowUpSpeed + FMath::Lerp(20.0f, 54.0f, WheelSlopeAllowanceAlpha));
         const float SuspensionVelocityLimit = FMath::Max(60.0f, MaxSuspensionVelocity);
-        // Uphill driving naturally gives the wheel mount a positive world-up velocity. Do not treat that
-        // plane-following motion as rebound; only the excess upward velocity above the ramp-follow speed
-        // should soften the damper.
-        const float SuspensionRelativeUpSpeed = UpwardSpeedAtMount - WheelPlaneFollowUpSpeed;
+        const float SuspensionRelativeUpSpeed = FVector::DotProduct(
+            RelativeSuspensionPointVelocity, HitNormal)
+            / FMath::Max(0.35f, static_cast<float>(FVector::DotProduct(HitNormal, Up)));
         const float BodyCompressionVelocity = FMath::Clamp(-SuspensionRelativeUpSpeed, -SuspensionVelocityLimit, SuspensionVelocityLimit);
-        const float TraceCompressionVelocity = (bWasGrounded)
+        // Async transforms may repeat between published results. Differentiating them adds spikes;
+        // use the body's velocity there. At a hard stop the previous stored length is clamped,
+        // so it cannot be differentiated against an unclamped measurement in either mode.
+        const float TraceCompressionVelocity = (!bAsyncPhysics && bWasGrounded
+            && PreviousSpringLength > MinSpringLength + 0.01f && ForceSpringLength > MinSpringLength)
             ? FMath::Clamp(
-                (PreviousSpringLength - ForceSpringLength) / FMath::Max(0.001f, ForceControlDeltaSeconds),
+                (PreviousSpringLength - ForceSpringLength) / FMath::Max(0.001f, DeltaSeconds),
                 -SuspensionVelocityLimit * 0.65f,
                 SuspensionVelocityLimit)
             : 0.0f;
         float CompressionVelocity = BodyCompressionVelocity;
-        if (TraceCompressionVelocity > CompressionVelocity)
+        if (!bAsyncPhysics && TraceCompressionVelocity > CompressionVelocity)
         {
             // A rising bump or ramp shortens the wheel trace before the chassis velocity has changed.
             // Blend that early compression signal in, but never use it to amplify rebound.
@@ -3270,10 +3457,14 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         const float WheelSprungMass = FMath::Max(1.0f, VehicleMassKg) / static_cast<float>(FMath::Max(1, WheelOffsets.Num()));
         const float CriticalDamping = 2.0f * FMath::Sqrt(FMath::Max(1.0f, EffectiveSpringRate) * WheelSprungMass);
         const float BaseDampingRatio = FMath::Clamp((SuspensionDamping * MassScale) / FMath::Max(1.0f, CriticalDamping), 0.55f, 1.05f);
-        const float EffectiveDampingRatio = CompressionVelocity >= 0.0f
-            ? FMath::Clamp(BaseDampingRatio * 0.72f, 0.48f, 0.78f)
-            : FMath::Clamp(BaseDampingRatio * 0.96f, 0.70f, 1.08f);
-        const float DamperCorrection = CompressionVelocity * CriticalDamping * EffectiveDampingRatio;
+        // Avoid aggressive delayed damping. The implicit correction below includes the
+        // sample interval and retains exact static support without low-pass filter lag.
+        const float EffectiveDampingRatio = bAsyncPhysics ? 1.0f
+            : (CompressionVelocity >= 0.0f
+                ? FMath::Clamp(BaseDampingRatio * 0.72f, 0.48f, 0.78f)
+                : FMath::Clamp(BaseDampingRatio * 0.96f, 0.70f, 1.08f));
+        const float EffectiveDamping = CriticalDamping * EffectiveDampingRatio;
+        const float DamperCorrection = CompressionVelocity * EffectiveDamping;
         const float SuspensionForceLimit = FMath::Max(
             RequiredSupportForcePerWheel * 0.42f,
             FMath::Min(
@@ -3289,9 +3480,12 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                     RequiredSupportForcePerWheel * 3.65f))
             : SuspensionForceLimit;
 
-        // Physical raycast suspension: full droop has no fake static lift; static ride height
-        // is carried by spring compression, and dampers react to relative body/wheel speed.
-        // This keeps slope contact realistic without gluing or hovering the chassis.
+        // Measured compression carries static load; damping uses relative surface velocity.
+        // In async mode the implicit solve predicts support during the next sample horizon,
+        // including near full droop. Wheels outside the actual trace reach were rejected above.
+        float AsyncSpringForce = SpringForce;
+        float AsyncSpringRate = EffectiveSpringRate * ProgressiveSpringMultiplier * SlopeSupportMultiplier;
+        float AsyncDamping = EffectiveDamping;
         float TargetSuspensionForce = FMath::Clamp(
             (SpringForce + DamperCorrection) * FMath::Clamp(SuspensionForceScale, 0.0f, 1.0f),
             0.0f,
@@ -3307,6 +3501,12 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                 0.0f,
                 GroundContactGuardForceLimit);
             TargetSuspensionForce = FMath::Clamp(TargetSuspensionForce + GroundGuardForce, 0.0f, EffectiveSuspensionForceLimit);
+            // Include hard-stop stiffness in the SAME implicit solve. Adding a stiff explicit
+            // assist after the stable spring would reintroduce delayed feedback oscillation.
+            AsyncSpringForce += FMath::Min(WheelGroundBottomOutDepth
+                * FMath::Max(0.0f, WheelGroundContactGuardStrength) * MassScale, GroundContactGuardForceLimit);
+            AsyncSpringRate += FMath::Max(0.0f, WheelGroundContactGuardStrength) * MassScale;
+            AsyncDamping += FMath::Max(0.0f, WheelGroundContactGuardDamping) * MassScale;
         }
 
         if (bDeepStepCompression)
@@ -3320,6 +3520,10 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                 0.0f,
                 StepFollowForceLimit);
             TargetSuspensionForce = FMath::Clamp(TargetSuspensionForce + StepFollowForce, 0.0f, EffectiveSuspensionForceLimit);
+            AsyncSpringForce += FMath::Min(StepCompressionDepth
+                * FMath::Max(0.0f, StepBodyFollowAssistStrength) * MassScale, StepFollowForceLimit);
+            AsyncSpringRate += FMath::Max(0.0f, StepBodyFollowAssistStrength) * MassScale;
+            AsyncDamping += FMath::Max(0.0f, StepBodyFollowAssistDamping) * MassScale;
         }
 
         if (!bWasGrounded)
@@ -3350,34 +3554,57 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                     + (BumpStopStartLength - ForceSpringLength) * SuspensionStrength * MassScale * FMath::Lerp(0.32f, 0.62f, DeepCompressionAlpha)
                     + BumpStopCompressionSpeed * SuspensionDamping * MassScale * 0.24f * BumpStopAlpha;
                 TargetSuspensionForce = FMath::Clamp(TargetSuspensionForce + BumpStopForce, 0.0f, EffectiveSuspensionForceLimit);
+                const float BumpStopLinearRate = FMath::Max(0.0f, SuspensionStrength) * MassScale
+                    * FMath::Lerp(0.32f, 0.62f, DeepCompressionAlpha);
+                AsyncSpringForce += BumpStopAlpha * BumpStopAlpha * RequiredSupportForcePerWheel * 1.05f
+                    + (BumpStopStartLength - ForceSpringLength) * BumpStopLinearRate;
+                AsyncSpringRate += BumpStopLinearRate + 2.0f * BumpStopAlpha
+                    * RequiredSupportForcePerWheel * 1.05f / FMath::Max(1.0f, BumpStopStartLength);
+                AsyncDamping += FMath::Max(0.0f, SuspensionDamping) * MassScale * 0.24f * BumpStopAlpha;
             }
         }
 
-        const float PreviousSuspensionForce = WheelSuspensionForces.IsValidIndex(WheelIndex) ? WheelSuspensionForces[WheelIndex] : 0.0f;
-        const bool bSuspensionForceIncreasing = TargetSuspensionForce > PreviousSuspensionForce;
+        if (bAsyncPhysics)
+        {
+            TargetSuspensionForce = FMath::Clamp(V3DVehicleSuspensionPolicy::StableSupportForce(
+                RequiredSupportForcePerWheel * SlopeSupportMultiplier, AsyncSpringForce, CompressionVelocity,
+                AsyncSpringRate, AsyncDamping, WheelSprungMass, SuspensionFeedbackSeconds)
+                * FMath::Clamp(SuspensionForceScale, 0.0f, 1.0f), 0.0f, EffectiveSuspensionForceLimit);
+        }
+
         const bool bCompressingSuspension = CompressionVelocity > 0.0f || ForceSpringLength < PreviousSpringLength - 0.5f;
-        float ContactBlendSpeed = bWasGrounded
-            ? FMath::Max(0.1f, SuspensionForceInterpSpeed)
-            : FMath::Max(0.1f, SuspensionForceInterpSpeed * 0.78f);
-        ContactBlendSpeed *= bSuspensionForceIncreasing
-            ? (bCompressingSuspension ? FMath::Max(0.1f, SuspensionCompressionRiseMultiplier) : 1.35f)
-            : FMath::Max(0.1f, SuspensionReboundReleaseMultiplier);
-        if (WheelGroundBottomOutDepth > KINDA_SMALL_NUMBER)
+        // Do not filter the async damper force: the former 9 Hz low-pass retained upward force
+        // after compression ended, adding energy on rebound. The implicit controller already
+        // limits feedback. Skip the unused interpolation/rate-limit work in this hot path too.
+        float SuspensionForce = TargetSuspensionForce;
+        if (!bAsyncPhysics)
         {
-            ContactBlendSpeed *= 2.25f;
+            const float PreviousSuspensionForce = WheelSuspensionForces.IsValidIndex(WheelIndex) ? WheelSuspensionForces[WheelIndex] : 0.0f;
+            const bool bSuspensionForceIncreasing = TargetSuspensionForce > PreviousSuspensionForce;
+            float ContactBlendSpeed = bWasGrounded
+                ? FMath::Max(0.1f, SuspensionForceInterpSpeed)
+                : FMath::Max(0.1f, SuspensionForceInterpSpeed * 0.78f);
+            ContactBlendSpeed *= bSuspensionForceIncreasing
+                ? (bCompressingSuspension ? FMath::Max(0.1f, SuspensionCompressionRiseMultiplier) : 1.35f)
+                : FMath::Max(0.1f, SuspensionReboundReleaseMultiplier);
+            if (WheelGroundBottomOutDepth > KINDA_SMALL_NUMBER)
+            {
+                ContactBlendSpeed *= 2.25f;
+            }
+            const float SmoothedSuspensionForce = FMath::FInterpTo(PreviousSuspensionForce, TargetSuspensionForce, ForceControlDeltaSeconds, ContactBlendSpeed);
+            float ForceChangeRateMultiplier = bSuspensionForceIncreasing
+                ? (bCompressingSuspension ? FMath::Max(0.1f, SuspensionCompressionRiseMultiplier) : 1.35f)
+                : FMath::Max(0.1f, SuspensionReboundReleaseMultiplier);
+            if (WheelGroundBottomOutDepth > KINDA_SMALL_NUMBER)
+            {
+                ForceChangeRateMultiplier *= 2.25f;
+            }
+            const float SuspensionForceStep = FMath::Max(
+                FMath::Max(1000.0f, MaxSuspensionForceChangePerSecond) * MassScale * ForceChangeRateMultiplier,
+                RequiredSupportForcePerWheel * (WheelGroundBottomOutDepth > KINDA_SMALL_NUMBER ? 58.0f : (bSuspensionForceIncreasing ? 15.0f : 4.0f))) * ForceControlDeltaSeconds;
+            SuspensionForce = FMath::Clamp(SmoothedSuspensionForce,
+                PreviousSuspensionForce - SuspensionForceStep, PreviousSuspensionForce + SuspensionForceStep);
         }
-        const float SmoothedSuspensionForce = FMath::FInterpTo(PreviousSuspensionForce, TargetSuspensionForce, ForceControlDeltaSeconds, ContactBlendSpeed);
-        float ForceChangeRateMultiplier = bSuspensionForceIncreasing
-            ? (bCompressingSuspension ? FMath::Max(0.1f, SuspensionCompressionRiseMultiplier) : 1.35f)
-            : FMath::Max(0.1f, SuspensionReboundReleaseMultiplier);
-        if (WheelGroundBottomOutDepth > KINDA_SMALL_NUMBER)
-        {
-            ForceChangeRateMultiplier *= 2.25f;
-        }
-        const float SuspensionForceStep = FMath::Max(
-            FMath::Max(1000.0f, MaxSuspensionForceChangePerSecond) * MassScale * ForceChangeRateMultiplier,
-            RequiredSupportForcePerWheel * (WheelGroundBottomOutDepth > KINDA_SMALL_NUMBER ? 58.0f : (bSuspensionForceIncreasing ? 15.0f : 4.0f))) * ForceControlDeltaSeconds;
-        float SuspensionForce = FMath::Clamp(SmoothedSuspensionForce, PreviousSuspensionForce - SuspensionForceStep, PreviousSuspensionForce + SuspensionForceStep);
 
         // If the chassis is already rebounding upward, do not keep pushing it up at full strength.
         // This keeps curbs and re-contact frames from becoming jumps while preserving normal spring support.
@@ -3405,7 +3632,7 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         const float TireNormalForce = SuspensionForce;
         WheelSuspensionForces[WheelIndex] = TireNormalForce;
 
-        if (SuspensionForce > KINDA_SMALL_NUMBER)
+        if (!bCaptureAsyncSnapshotForCurrentRun && SuspensionForce > KINDA_SMALL_NUMBER)
         {
             // Keep most of the load on the suspension, but apply it close enough to the tire contact
             // patch to create a real pitch-up moment on ramps. This prevents nose/chassis digging
@@ -3444,7 +3671,7 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         {
             WheelRight = FVector::CrossProduct(Up, WheelForward).GetSafeNormal();
         }
-        const FVector ContactVelocity = Body->GetPhysicsLinearVelocityAtPoint(Hit.ImpactPoint);
+        const FVector ContactVelocity = Body->GetPhysicsLinearVelocityAtPoint(Hit.ImpactPoint) - GroundVelocity;
 
         WheelState.MountWorld = MountWorld;
         WheelState.ContactWorld = Hit.ImpactPoint;
@@ -3457,6 +3684,38 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         WheelState.NormalForce = TireNormalForce;
         WheelState.ForwardSpeed = FVector::DotProduct(ContactVelocity, WheelForward);
         WheelState.LateralSpeed = FVector::DotProduct(ContactVelocity, WheelRight);
+
+        if (bCaptureAsyncSnapshotForCurrentRun)
+        {
+            FVehicleAsyncWheelSnapshot& AsyncWheel = PendingAsyncSnapshot.Wheels.AddDefaulted_GetRef();
+            AsyncWheel.LocalOffset = WheelState.LocalOffset;
+            AsyncWheel.ImpactPoint = Hit.ImpactPoint;
+            AsyncWheel.ImpactNormal = HitNormal;
+            AsyncWheel.GroundVelocity = GroundVelocity;
+            AsyncWheel.WheelRadius = SafeWheelRadius;
+            AsyncWheel.MinSpringLength = MinSpringLength;
+            AsyncWheel.MaxSpringLength = MaxSpringLength;
+            AsyncWheel.TargetRideSpringLength = TargetRideSpringLength;
+            AsyncWheel.BumpStopStartLength = FMath::Clamp(
+                MinSpringLength + FMath::Max(1.0f, MaxWheelCompressionTravel) * 0.42f,
+                MinSpringLength + 0.5f,
+                FMath::Max(MinSpringLength + 0.5f, TargetRideSpringLength));
+            AsyncWheel.EffectiveSpringRate = EffectiveSpringRate;
+            AsyncWheel.EffectiveDamping = EffectiveDamping;
+            AsyncWheel.RequiredSupportForce = RequiredSupportForcePerWheel;
+            AsyncWheel.SuspensionForceLimit = EffectiveSuspensionForceLimit;
+            AsyncWheel.SuspensionForceScale = FMath::Clamp(SuspensionForceScale, 0.0f, 1.0f);
+            AsyncWheel.SlopeSupportMultiplier = SlopeSupportMultiplier;
+            AsyncWheel.SuspensionStrength = SuspensionStrength;
+            AsyncWheel.SuspensionDamping = SuspensionDamping;
+            AsyncWheel.GroundContactGuardStrength = WheelGroundContactGuardStrength;
+            AsyncWheel.GroundContactGuardDamping = WheelGroundContactGuardDamping;
+            AsyncWheel.GroundContactGuardForceLimit = GroundContactGuardForceLimit;
+            AsyncWheel.SteerAngleRad = WheelSteerAngle;
+            AsyncWheel.bHasContact = true;
+            AsyncWheel.bFront = WheelState.bFront;
+            AsyncWheel.bRightSide = WheelState.bRightSide;
+        }
 
         WheelGrounded[WheelIndex] = true;
         WheelSpringLengths[WheelIndex] = PhysicalSpringLength;
@@ -3497,8 +3756,24 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
             return;
         }
 
+        if (bCaptureAsyncSnapshotForCurrentRun)
+        {
+            return;
+        }
         const float CompressionDifference = RightWheel->Compression - LeftWheel->Compression;
-        const float AntiRollForce = FMath::Clamp(CompressionDifference * AntiRollBarStiffness * MassScale, -MaxAntiRollForce * MassScale, MaxAntiRollForce * MassScale);
+        const float TrackWidth = FMath::Max(40.0f, static_cast<float>((RightWheel->LocalOffset - LeftWheel->LocalOffset).Size2D()));
+        const float SafeMassForRoll = FMath::Max(10.0f, VehicleMassKg);
+        const float EstRollInertia = (SafeMassForRoll / 3.0f) * (BodyExtent.Y * BodyExtent.Y + BodyExtent.Z * BodyExtent.Z);
+        const float RollRate = FVector::DotProduct(AngularVelocity, Forward);
+        const float AntiRollForce = V3DVehicleSuspensionPolicy::DampedAntiRollForce(
+            CompressionDifference,
+            RollRate,
+            TrackWidth,
+            AntiRollBarStiffness,
+            MassScale,
+            MaxAntiRollForce * MassScale,
+            EstRollInertia,
+            FMath::Max(0.008f, SuspensionFeedbackSeconds));
         if (!FMath::IsNearlyZero(AntiRollForce, 1.0f))
         {
             const FVector AntiRollAxis = FMath::Lerp(GravityUp, Up, 0.35f).GetSafeNormal();
@@ -3579,14 +3854,27 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
             const float BaseDrive = (SmoothedThrottleInput >= 0.0f ? EngineForce * GearTorqueMultiplier : ReverseForce) * MassScale;
             LongitudinalDemand = SmoothedThrottleInput * BaseDrive * AxleDriveShare * SpeedLimiter / static_cast<float>(GroundedAxleCount);
         }
-        else if (FMath::Abs(WheelState.ForwardSpeed) > 25.0f)
+        else if (FMath::Abs(WheelState.ForwardSpeed) > 1.0f)
         {
-            LongitudinalDemand = -FMath::Sign(WheelState.ForwardSpeed) * EngineBrakingForce * MassScale / static_cast<float>(FMath::Max(1, GroundedWheels));
+            const float SmoothSign = V3DVehicleSuspensionPolicy::SmoothLowSpeedSign(WheelState.ForwardSpeed, 35.0f);
+            LongitudinalDemand = -SmoothSign * EngineBrakingForce * MassScale / static_cast<float>(FMath::Max(1, GroundedWheels));
         }
 
-        if (FMath::Abs(WheelState.ForwardSpeed) > 15.0f && RollingResistance > 0.0f)
+        if (FMath::Abs(WheelState.ForwardSpeed) > 1.0f && RollingResistance > 0.0f)
         {
-            LongitudinalDemand += -FMath::Sign(WheelState.ForwardSpeed) * TireNormalLoad * RollingResistance;
+            const float SmoothRollSign = V3DVehicleSuspensionPolicy::SmoothLowSpeedSign(WheelState.ForwardSpeed, 25.0f);
+            LongitudinalDemand += -SmoothRollSign * TireNormalLoad * RollingResistance;
+        }
+
+        if (!bThrottleIsBrake && AbsThrottle <= 0.02f)
+        {
+            const float WheelMassForLong = FMath::Max(1.0f, VehicleMassKg) / static_cast<float>(FMath::Max(1, WheelOffsets.Num()));
+            const float MaxPassiveLongForce = V3DVehicleSuspensionPolicy::NonReversingForceCap(
+                WheelMassForLong,
+                FMath::Abs(WheelState.ForwardSpeed),
+                FMath::Max(0.016f, SuspensionFeedbackSeconds),
+                0.55f);
+            LongitudinalDemand = FMath::Clamp(LongitudinalDemand, -MaxPassiveLongForce, MaxPassiveLongForce);
         }
 
         const float UphillForwardAmount = FMath::Clamp(
@@ -3642,11 +3930,32 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         constexpr float PacejkaShapeC = 1.35f;
         const float PacejkaStiffnessB = CorneringStiffness / FMath::Max(0.5f, PacejkaShapeC * TireLateralFriction);
         const float PacejkaNormalized = -FMath::Sin(PacejkaShapeC * FMath::Atan(PacejkaStiffnessB * SlipAngle));
-        const float TargetLateralForce = FMath::Clamp(PacejkaNormalized * LateralLimit, -LateralLimit, LateralLimit) * FMath::Clamp(TireLateralForceScale, 0.0f, 1.0f);
-        const float PreviousLateralForce = WheelLateralForces.IsValidIndex(WheelState.Index) ? WheelLateralForces[WheelState.Index] : 0.0f;
-        const float SmoothedLateralForce = FMath::FInterpTo(PreviousLateralForce, TargetLateralForce, ForceControlDeltaSeconds, FMath::Max(0.1f, TireForceInterpSpeed));
-        const float LateralForceStep = FMath::Max(1000.0f, MaxLateralForceChangePerSecond) * MassScale * ForceControlDeltaSeconds;
-        const float LateralForce = FMath::Clamp(SmoothedLateralForce, PreviousLateralForce - LateralForceStep, PreviousLateralForce + LateralForceStep);
+        float TargetLateralForce = FMath::Clamp(PacejkaNormalized * LateralLimit, -LateralLimit, LateralLimit) * FMath::Clamp(TireLateralForceScale, 0.0f, 1.0f);
+        // Implicit stability bound: never apply more lateral force than can stop the wheel's lateral
+        // slip over the feedback horizon, or delayed GT->PT integration reverses the slide every
+        // frame and causes violent left-right fishtailing ("와리가리").
+        const float WheelMassForLat = FMath::Max(1.0f, VehicleMassKg) / static_cast<float>(FMath::Max(1, WheelOffsets.Num()));
+        const float LatFeedbackSec = FMath::Max(0.025f, SuspensionFeedbackSeconds);
+        const float AbsWheelLatSpeed = FMath::Abs(WheelState.LateralSpeed);
+        const float LowSpeedLatRamp = FMath::Clamp(AbsWheelLatSpeed / 6.0f, 0.0f, 1.0f);
+        TargetLateralForce *= LowSpeedLatRamp;
+        const float MaxNonReversingLatForce = V3DVehicleSuspensionPolicy::NonReversingForceCap(
+            WheelMassForLat,
+            AbsWheelLatSpeed,
+            LatFeedbackSec,
+            bAsyncPhysics ? 0.50f : 0.80f);
+        TargetLateralForce = FMath::Clamp(TargetLateralForce, -MaxNonReversingLatForce, MaxNonReversingLatForce);
+
+        // In async mode, do NOT low-pass filter lateral force with FInterpTo: filter lag keeps
+        // pushing sideways AFTER lateral velocity crosses zero, pumping energy into left-right wobble.
+        float LateralForce = TargetLateralForce;
+        if (!bAsyncPhysics)
+        {
+            const float PreviousLateralForce = WheelLateralForces.IsValidIndex(WheelState.Index) ? WheelLateralForces[WheelState.Index] : 0.0f;
+            const float SmoothedLateralForce = FMath::FInterpTo(PreviousLateralForce, TargetLateralForce, ForceControlDeltaSeconds, FMath::Max(0.1f, TireForceInterpSpeed));
+            const float LateralForceStep = FMath::Max(1000.0f, MaxLateralForceChangePerSecond) * MassScale * ForceControlDeltaSeconds;
+            LateralForce = FMath::Clamp(SmoothedLateralForce, PreviousLateralForce - LateralForceStep, PreviousLateralForce + LateralForceStep);
+        }
         if (WheelLateralForces.IsValidIndex(WheelState.Index))
         {
             WheelLateralForces[WheelState.Index] = LateralForce;
@@ -3665,14 +3974,13 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         }
         const FVector LateralForceLocation = FMath::Lerp(WheelState.ContactWorld, CenterHeightLocation, FMath::Clamp(LateralForceCenterOfMassHeightBlend, 0.0f, 1.0f));
 
-        if (!FMath::IsNearlyZero(LongitudinalForce, 1.0f))
+        if (!bCaptureAsyncSnapshotForCurrentRun)
         {
+            if (!FMath::IsNearlyZero(LongitudinalForce, 1.0f))
             {
                 AddVehicleForceAtLocation(WheelState.WheelForward * LongitudinalForce, LongitudinalForceLocation);
             }
-        }
-        if (!FMath::IsNearlyZero(LateralForce, 1.0f))
-        {
+            if (!FMath::IsNearlyZero(LateralForce, 1.0f))
             {
                 AddVehicleForceAtLocation(WheelState.WheelRight * LateralForce, LateralForceLocation);
             }
@@ -3691,9 +3999,15 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
 
         if (GroundedPitchRollDampingTorque > 0.0f)
         {
-            const FVector PitchRollDampingTorque = (-PitchRollAngularVelocity * GroundedPitchRollDampingTorque * MassScale * FMath::Clamp(GroundedRatioForAttitude, 0.25f, 1.0f))
-                .GetClampedToMaxSize(FMath::Max(1.0f, MaxGroundedPitchRollDampingTorque * MassScale));
-            if (!PitchRollDampingTorque.IsNearlyZero(1.0f))
+            const float SafeMass = FMath::Max(10.0f, VehicleMassKg);
+            const float EstPitchRollInertia = (SafeMass / 3.0f) * (BodyExtent.X * BodyExtent.X + BodyExtent.Z * BodyExtent.Z);
+            const float MaxNonReversingPRTorque = (EstPitchRollInertia * static_cast<float>(PitchRollAngularVelocity.Size()) / FMath::Max(0.025f, SuspensionFeedbackSeconds))
+                * (bAsyncPhysics ? 0.35f : 0.75f);
+            const float TorqueCap = FMath::Min(FMath::Max(1.0f, MaxGroundedPitchRollDampingTorque * MassScale), FMath::Max(1.0f, MaxNonReversingPRTorque));
+            const FVector PitchRollDampingTorque = (-PitchRollAngularVelocity * GroundedPitchRollDampingTorque * MassScale
+                * FMath::Clamp(GroundedRatioForAttitude, 0.25f, 1.0f) * (bAsyncPhysics ? 0.45f : 1.0f))
+                .GetClampedToMaxSize(TorqueCap);
+            if (!bCaptureAsyncSnapshotForCurrentRun && !PitchRollDampingTorque.IsNearlyZero(1.0f))
             {
                 AddVehicleTorqueInRadians(PitchRollDampingTorque);
             }
@@ -3718,9 +4032,11 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                     continue;
                 }
 
+                // Use uniform grounded weight instead of noisy per-frame NormalForce so suspension
+                // transients never feed back into TargetRoadUp and pitch/roll attitude torque.
                 const float TraceWeight = WheelState.bGrounded
-                    ? FMath::Max(1.0f, WheelState.NormalForce)
-                    : RequiredSupportForcePerWheel * FMath::Clamp(UngroundedRoadTraceAttitudeWeight, 0.0f, 1.0f);
+                    ? 1.0f
+                    : FMath::Clamp(UngroundedRoadTraceAttitudeWeight, 0.0f, 1.0f);
                 if (TraceWeight <= KINDA_SMALL_NUMBER)
                 {
                     continue;
@@ -3775,39 +4091,85 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                 TargetRoadUp *= -1.0f;
             }
 
-            const FVector CurrentUp = Body->GetUpVector().GetSafeNormal();
-            const FVector AttitudeErrorAxis = FVector::CrossProduct(CurrentUp, TargetRoadUp);
-            const FVector AttitudeDamping = -PitchRollAngularVelocity * TerrainAttitudeTorqueDamping * MassScale;
-            const FVector AttitudeTorque = (AttitudeErrorAxis * TerrainAttitudeTorqueStrength * MassScale + AttitudeDamping)
-                .GetClampedToMaxSize(FMath::Max(1.0f, MaxTerrainAttitudeTorque * MassScale));
-            if (!AttitudeTorque.IsNearlyZero(1.0f))
+            if (!bHasSmoothedRoadUp || SmoothedRoadUp.ContainsNaN() || SmoothedRoadUp.IsNearlyZero())
             {
-                AddVehicleTorqueInRadians(AttitudeTorque * FMath::Clamp(GroundedRatioForAttitude, 0.25f, 1.0f));
+                SmoothedRoadUp = TargetRoadUp;
+                bHasSmoothedRoadUp = true;
+            }
+            else
+            {
+                const float BlendAlpha = 1.0f - FMath::Exp(-10.0f * ForceControlDeltaSeconds);
+                SmoothedRoadUp = FMath::Lerp(SmoothedRoadUp, TargetRoadUp, BlendAlpha).GetSafeNormal();
+                if (SmoothedRoadUp.IsNearlyZero())
+                {
+                    SmoothedRoadUp = TargetRoadUp;
+                }
+            }
+
+            if (bCaptureAsyncSnapshotForCurrentRun)
+            {
+                PendingAsyncSnapshot.TargetRoadUp = SmoothedRoadUp;
+                PendingAsyncSnapshot.bHasTargetRoadUp = true;
+            }
+            else
+            {
+                const FVector CurrentUp = Body->GetUpVector().GetSafeNormal();
+                const FVector AttitudeErrorAxis = FVector::CrossProduct(CurrentUp, SmoothedRoadUp);
+                const float SafeMassForAtt = FMath::Max(10.0f, VehicleMassKg);
+                const float EstPRInertia = (SafeMassForAtt / 3.0f) * (BodyExtent.X * BodyExtent.X + BodyExtent.Z * BodyExtent.Z);
+                const float MaxAttDamp = V3DVehicleSuspensionPolicy::NonReversingTorqueCap(
+                    EstPRInertia,
+                    static_cast<float>(PitchRollAngularVelocity.Size()),
+                    FMath::Max(0.016f, SuspensionFeedbackSeconds),
+                    0.45f);
+                const FVector AttitudeDamping = (-PitchRollAngularVelocity * TerrainAttitudeTorqueDamping * MassScale)
+                    .GetClampedToMaxSize(FMath::Max(1.0f, MaxAttDamp));
+                const FVector AttitudeTorque = (AttitudeErrorAxis * TerrainAttitudeTorqueStrength * MassScale + AttitudeDamping)
+                    .GetClampedToMaxSize(FMath::Max(1.0f, MaxTerrainAttitudeTorque * MassScale));
+                if (!AttitudeTorque.IsNearlyZero(1.0f))
+                {
+                    const float AttitudeAsyncScale = bAsyncPhysics ? 0.40f : 1.0f;
+                    AddVehicleTorqueInRadians(AttitudeTorque * FMath::Clamp(GroundedRatioForAttitude, 0.25f, 1.0f) * AttitudeAsyncScale);
+                }
             }
         }
 
-        const float MaxPitchRollRate = FMath::Max(0.1f, MaxGroundedPitchRollRateRadians);
-        if (FMath::Abs(PitchRate) > MaxPitchRollRate || FMath::Abs(RollRate) > MaxPitchRollRate)
+        // Skip discrete GT-delayed angular velocity snaps under Async Physics: reading a 1-2 frame
+        // delayed velocity and injecting an opposite velocity-change impulse creates positive-feedback
+        // pitch/roll shaking. Native Chaos AngularDamping(4.2) damps this with zero latency.
+        if (!bAsyncPhysics)
         {
-            FVector ClampedAngularVelocity = CurrentAngularVelocity;
-            ClampedAngularVelocity += BodyRightAxis * (FMath::Clamp(PitchRate, -MaxPitchRollRate, MaxPitchRollRate) - PitchRate);
-            ClampedAngularVelocity += BodyForwardAxis * (FMath::Clamp(RollRate, -MaxPitchRollRate, MaxPitchRollRate) - RollRate);
-            Body->SetPhysicsAngularVelocityInRadians(ClampedAngularVelocity);
-        }
-
-        if (GroundedWheels >= 3
-            && FMath::Abs(SmoothedThrottleInput) < 0.04f
-            && FMath::Abs(SmoothedSteeringInput) < 0.04f
-            && Body->GetPhysicsLinearVelocity().SizeSquared2D() < FMath::Square(120.0f))
-        {
-            const float KillAlpha = FMath::Clamp(ForceControlDeltaSeconds * FMath::Max(0.0f, LowSpeedPitchRollAngularDamping), 0.0f, 0.85f);
-            if (KillAlpha > 0.0f)
+            const float MaxPitchRollRate = FMath::Max(0.1f, MaxGroundedPitchRollRateRadians);
+            if (FMath::Abs(PitchRate) > MaxPitchRollRate || FMath::Abs(RollRate) > MaxPitchRollRate)
             {
-                const FVector IdleAngularVelocity = Body->GetPhysicsAngularVelocityInRadians();
-                const float IdlePitchRate = FVector::DotProduct(IdleAngularVelocity, BodyRightAxis);
-                const float IdleRollRate = FVector::DotProduct(IdleAngularVelocity, BodyForwardAxis);
-                const FVector IdlePitchRollAngularVelocity = BodyRightAxis * IdlePitchRate + BodyForwardAxis * IdleRollRate;
-                Body->SetPhysicsAngularVelocityInRadians(IdleAngularVelocity - IdlePitchRollAngularVelocity * KillAlpha);
+                const FVector DeltaAngVel = (
+                    BodyRightAxis * (FMath::Clamp(PitchRate, -MaxPitchRollRate, MaxPitchRollRate) - PitchRate)
+                    + BodyForwardAxis * (FMath::Clamp(RollRate, -MaxPitchRollRate, MaxPitchRollRate) - RollRate))
+                    .GetClampedToMaxSize(12.0);
+                if (!DeltaAngVel.ContainsNaN() && !DeltaAngVel.IsNearlyZero())
+                {
+                    Body->AddAngularImpulseInRadians(DeltaAngVel, NAME_None, true);
+                }
+            }
+
+            if (GroundedWheels >= 3
+                && FMath::Abs(SmoothedThrottleInput) < 0.04f
+                && FMath::Abs(SmoothedSteeringInput) < 0.04f
+                && Body->GetPhysicsLinearVelocity().SizeSquared2D() < FMath::Square(120.0f))
+            {
+                const float KillAlpha = FMath::Clamp(ForceControlDeltaSeconds * FMath::Max(0.0f, LowSpeedPitchRollAngularDamping), 0.0f, 0.85f);
+                if (KillAlpha > 0.0f)
+                {
+                    const FVector IdleAngularVelocity = Body->GetPhysicsAngularVelocityInRadians();
+                    const float IdlePitchRate = FVector::DotProduct(IdleAngularVelocity, BodyRightAxis);
+                    const float IdleRollRate = FVector::DotProduct(IdleAngularVelocity, BodyForwardAxis);
+                    const FVector IdlePitchRollDelta = (-(BodyRightAxis * IdlePitchRate + BodyForwardAxis * IdleRollRate) * KillAlpha)
+                        .GetClampedToMaxSize(12.0);
+                    if (!IdlePitchRollDelta.ContainsNaN() && !IdlePitchRollDelta.IsNearlyZero())
+                    {
+                        Body->AddAngularImpulseInRadians(IdlePitchRollDelta, NAME_None, true);
+                    }
+                }
             }
         }
     }
@@ -3815,14 +4177,14 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
     if (GroundedWheels > 0)
     {
         const float GroundedRatioForRebound = static_cast<float>(GroundedWheels) / static_cast<float>(FMath::Max(1, WheelOffsets.Num()));
-        FVector CurrentVelocity = Body->GetPhysicsLinearVelocity();
-        const float WorldUpSpeed = FVector::DotProduct(CurrentVelocity, GravityUp);
+        const FVector CurrentVelocity = Body->GetPhysicsLinearVelocity();
         const float ReboundThreshold = FMath::Max(0.0f, GroundedReboundSpeedThreshold);
 
         // Rebound damping should kill launch energy, but it must not cap the vertical velocity required
         // to follow a real ramp. Estimate the Z speed needed to stay on the average contact plane and
         // use that as the damping threshold while the wheels are on a drivable slope.
         FVector WeightedGroundNormal = FVector::ZeroVector;
+        FVector WeightedGroundVelocity = FVector::ZeroVector;
         float WeightedGroundNormalWeight = 0.0f;
         for (const FVehicleWheelState& WheelState : WheelStates)
         {
@@ -3833,16 +4195,23 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
 
             const float WheelWeight = FMath::Max(1.0f, WheelState.NormalForce);
             WeightedGroundNormal += WheelState.ImpactNormal.GetSafeNormal() * WheelWeight;
+            WeightedGroundVelocity += WheelState.GroundVelocity * WheelWeight;
             WeightedGroundNormalWeight += WheelWeight;
         }
 
+        // All rebound tests must use the same relative frame as the wheel dampers. Otherwise
+        // a rising platform would count as chassis rebound and cancel its suspension support.
+        const FVector AverageGroundVelocity = WeightedGroundNormalWeight > 0.0f
+            ? WeightedGroundVelocity / WeightedGroundNormalWeight : FVector::ZeroVector;
+        const FVector RelativeVelocity = CurrentVelocity - AverageGroundVelocity;
+        const float WorldUpSpeed = FVector::DotProduct(RelativeVelocity, GravityUp);
         float EffectiveReboundThreshold = ReboundThreshold;
         if (WeightedGroundNormalWeight > 0.0f)
         {
             const FVector AverageGroundNormal = (WeightedGroundNormal / WeightedGroundNormalWeight).GetSafeNormal();
             if (!AverageGroundNormal.IsNearlyZero() && FVector::DotProduct(AverageGroundNormal, GravityUp) > 0.20f)
             {
-                const FVector HorizontalVelocity = FVector::VectorPlaneProject(CurrentVelocity, GravityUp);
+                const FVector HorizontalVelocity = FVector::VectorPlaneProject(RelativeVelocity, GravityUp);
                 const float PlaneFollowUpSpeed = FMath::Max(
                     0.0f,
                     -FVector::DotProduct(AverageGroundNormal, HorizontalVelocity) / FVector::DotProduct(AverageGroundNormal, GravityUp));
@@ -3867,10 +4236,13 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
             // A real damper removes rebound energy. The cap is ramp-aware, and it is skipped
             // while any wheel is actively compressing so uphill ramps can lift the car naturally.
             const float MaxRetainedUpSpeed = FMath::Max(EffectiveReboundThreshold * 1.18f, EffectiveReboundThreshold + 22.0f);
-            if (WorldUpSpeed > MaxRetainedUpSpeed)
+            if (!bAsyncPhysics && WorldUpSpeed > MaxRetainedUpSpeed)
             {
-                CurrentVelocity -= GravityUp * (WorldUpSpeed - MaxRetainedUpSpeed);
-                Body->SetPhysicsLinearVelocity(CurrentVelocity);
+                const FVector ReboundVelDelta = (-GravityUp * (WorldUpSpeed - MaxRetainedUpSpeed)).GetClampedToMaxSize(2500.0);
+                if (!ReboundVelDelta.ContainsNaN() && !ReboundVelDelta.IsNearlyZero())
+                {
+                    Body->AddImpulse(ReboundVelDelta, NAME_None, true);
+                }
             }
         }
     }
@@ -3922,8 +4294,14 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                 const float SideSpeed = FVector::DotProduct(CurrentVelocity, FlatRight);
                 if (!FMath::IsNearlyZero(SideSpeed, 1.0f))
                 {
-                    CurrentVelocity -= FlatRight * SideSpeed * DampingAlpha;
-                    Body->SetPhysicsLinearVelocity(CurrentVelocity);
+                    if (!bAsyncPhysics)
+                    {
+                        const FVector SideDampDelta = (-FlatRight * (SideSpeed * DampingAlpha)).GetClampedToMaxSize(2500.0);
+                        if (!SideDampDelta.ContainsNaN() && !SideDampDelta.IsNearlyZero())
+                        {
+                            Body->AddImpulse(SideDampDelta, NAME_None, true);
+                        }
+                    }
                 }
             }
         }
@@ -3952,7 +4330,7 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
         const float BicycleYawRate = YawDirectionSign * EffectiveYawSpeed * FMath::Tan(BaseSteeringAngle) / FMath::Max(80.0f, Wheelbase);
         // Real-world centripetal acceleration cap (~1.35g = 1323 cm/s^2): at highway speed,
         // a real car cannot physically yaw faster than a_lat_max / v without spinning out.
-        const float CentripetalYawCap = 833.0f / FMath::Max(650.0f, AbsBodyForwardSpeed);
+        const float CentripetalYawCap = 540.0f / FMath::Max(650.0f, AbsBodyForwardSpeed);
         const float PhysicalYawRateLimit = FMath::Min(FMath::Max(0.75f, MaxAngularVelocityRadians), CentripetalYawCap);
         const float DesiredYawRate = FMath::Clamp(
             BicycleYawRate,
@@ -4007,11 +4385,20 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
             // straightens the car smoothly when steering is released, while allowing crisp planted turns.
             const float AllowedYawRate = FMath::Max(0.12f, DesiredYawAbs * 1.15f + 0.06f);
             const float OvershootAlpha = FMath::Clamp((YawRateAbs - AllowedYawRate) / FMath::Max(0.08f, AllowedYawRate), 0.0f, 1.0f);
-            const float IdleYawDampingAlpha = SteeringAmount < 0.02f ? 1.65f : (SteeringAmount < 0.06f ? 1.0f : 0.0f);
+            const float IdleYawDampingAlpha = SteeringAmount < 0.02f ? 1.25f : (SteeringAmount < 0.06f ? 0.85f : 0.0f);
             const float DampingTargetYawRate = SteeringAmount > 0.06f ? DesiredYawRate : 0.0f;
             const float DampingError = DampingTargetYawRate - YawRate;
-            const float YawDampingTorque = DampingError * SteeringYawDamping * MassScale * GroundedRatio
-                * FMath::Max(IdleYawDampingAlpha * 1.25f, FMath::Max(0.35f, OvershootAlpha * 1.60f));
+            // Implicit stability cap on yaw damping torque: never reverse YawRate across the async
+            // feedback horizon (eliminates high-frequency left-right yaw oscillation / fishtailing).
+            const float SafeMassForYaw = FMath::Max(10.0f, VehicleMassKg);
+            const float EstYawInertia = (SafeMassForYaw / 3.0f) * (BodyExtent.X * BodyExtent.X + BodyExtent.Y * BodyExtent.Y);
+            const float MaxNonReversingYawTorque = (EstYawInertia * FMath::Abs(DampingError) / FMath::Max(0.025f, SuspensionFeedbackSeconds))
+                * (bAsyncPhysics ? 0.45f : 0.80f);
+            const float RawYawDampingTorque = DampingError * SteeringYawDamping * MassScale * GroundedRatio
+                * FMath::Max(IdleYawDampingAlpha, FMath::Max(0.35f, OvershootAlpha * 1.35f));
+            const float YawDampingTorque = (SteeringAmount < 0.02f && YawRateAbs < 0.03f)
+                ? 0.0f
+                : FMath::Clamp(RawYawDampingTorque, -MaxNonReversingYawTorque, MaxNonReversingYawTorque);
 
             // Traction vector alignment (GTA-style lateral grip): smoothly converts grounded sideways
             // sliding velocity into forward cornering momentum so the car carves arcs instead of
@@ -4033,11 +4420,16 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
                         const float RemovedSide = SideComp * SideKillAlpha;
                         // Preserve cornering speed cleanly while eliminating lateral slide.
                         const float RedirectedForwardBoost = FMath::Abs(RemovedSide) * 0.35f * (ForwardComp >= 0.0f ? 1.0f : -1.0f);
-                        EscVelocity -= FlatRight * RemovedSide;
-                        EscVelocity += FlatForward * RedirectedForwardBoost;
-                        if (!EscVelocity.ContainsNaN())
+                        // Apply ESC lateral-to-forward redirection as a velocity-change delta so Chaos async
+                        // physics keeps all newly integrated engine thrust instead of reverting to stale GT velocity.
+                        if (!bAsyncPhysics)
                         {
-                            Body->SetPhysicsLinearVelocity(EscVelocity);
+                            const FVector EscVelDelta = ((-FlatRight * RemovedSide) + (FlatForward * RedirectedForwardBoost))
+                                .GetClampedToMaxSize(2500.0);
+                            if (!EscVelDelta.ContainsNaN() && !EscVelDelta.IsNearlyZero())
+                            {
+                                Body->AddImpulse(EscVelDelta, NAME_None, true);
+                            }
                         }
                     }
                 }
@@ -4045,30 +4437,93 @@ void AVehiclePawn::ApplySuspensionAndDrive(float DeltaSeconds)
 
             const float EffectiveSteeringTorqueLimit = MaxSteeringAssistTorque * MassScale
                 * FMath::Lerp(1.0f, HighSpeedSteeringAuthority, HighSpeedAssistAlpha);
+            const float CombinedYawCap = FMath::Min(
+                EffectiveSteeringTorqueLimit,
+                FMath::Max(FMath::Abs(YawAssistTorque), MaxNonReversingYawTorque));
             const float SteeringTotalTorque = FMath::Clamp(
                 YawAssistTorque + YawDampingTorque,
-                -EffectiveSteeringTorqueLimit,
-                EffectiveSteeringTorqueLimit);
-            if (!FMath::IsNearlyZero(SteeringTotalTorque, 1.0f))
+                -CombinedYawCap,
+                CombinedYawCap);
+            if (!bCaptureAsyncSnapshotForCurrentRun && !FMath::IsNearlyZero(SteeringTotalTorque, 1.0f))
             {
                 AddVehicleTorqueInRadians(Up * SteeringTotalTorque);
             }
 
-            const FVector CurrentAngularVelocity = Body->GetPhysicsAngularVelocityInRadians();
-            const FVector BodyYawAngularVelocity = Up * FVector::DotProduct(CurrentAngularVelocity, Up);
-            const FVector NonYawAngularVelocity = CurrentAngularVelocity - BodyYawAngularVelocity;
-            const FVector PitchRollDampingTorque = (-NonYawAngularVelocity * UprightTorqueDamping * MassScale * 0.18f)
-                .GetClampedToMaxSize(FMath::Max(1.0f, UprightTorqueDamping * MassScale * 0.35f));
-            if (!PitchRollDampingTorque.IsNearlyZero(1.0f))
+            if (!bAsyncPhysics && !bCaptureAsyncSnapshotForCurrentRun)
             {
-                AddVehicleTorqueInRadians(PitchRollDampingTorque);
+                const FVector CurrentAngularVelocity = Body->GetPhysicsAngularVelocityInRadians();
+                const FVector BodyYawAngularVelocity = Up * FVector::DotProduct(CurrentAngularVelocity, Up);
+                const FVector NonYawAngularVelocity = CurrentAngularVelocity - BodyYawAngularVelocity;
+                const FVector PitchRollDampingTorque = (-NonYawAngularVelocity * UprightTorqueDamping * MassScale * 0.18f)
+                    .GetClampedToMaxSize(FMath::Max(1.0f, UprightTorqueDamping * MassScale * 0.35f));
+                if (!PitchRollDampingTorque.IsNearlyZero(1.0f))
+                {
+                    AddVehicleTorqueInRadians(PitchRollDampingTorque);
+                }
             }
         }
     }
-    else {
+    else if (!bCaptureAsyncSnapshotForCurrentRun)
+    {
         const FVector AirDampingTorque = (-AngularVelocity * FMath::Max(0.0f, AirborneAngularDampingTorque) * MassScale)
             .GetClampedToMaxSize(FMath::Max(1.0f, MaxAirborneAngularDampingTorque * MassScale));
         AddVehicleTorqueInRadians(AirDampingTorque);
+    }
+
+    if (bCaptureAsyncSnapshotForCurrentRun)
+    {
+        PendingAsyncSnapshot.GravityUp = GravityUp;
+        PendingAsyncSnapshot.BodyExtent = BodyExtent;
+        PendingAsyncSnapshot.VehicleMassKg = FMath::Max(10.0f, VehicleMassKg);
+        PendingAsyncSnapshot.MassScale = MassScale;
+        PendingAsyncSnapshot.Wheelbase = Wheelbase;
+        PendingAsyncSnapshot.TrackWidth = FMath::Max(40.0f, BodyExtent.Y * 1.75f);
+        PendingAsyncSnapshot.MaxSpeedForward = FMath::Max(500.0f, MaxSpeedForward);
+        PendingAsyncSnapshot.SmoothedThrottleInput = SmoothedThrottleInput;
+        PendingAsyncSnapshot.SmoothedSteeringInput = SmoothedSteeringInput;
+        PendingAsyncSnapshot.GearTorqueMultiplier = GearTorqueMultiplier;
+        PendingAsyncSnapshot.DrivenFrontTorqueShare = FrontDriveShare;
+        PendingAsyncSnapshot.EngineForce = EngineForce;
+        PendingAsyncSnapshot.ReverseForce = ReverseForce;
+        PendingAsyncSnapshot.BrakeForce = BrakeForce;
+        PendingAsyncSnapshot.EngineBrakingForce = EngineBrakingForce;
+        PendingAsyncSnapshot.RollingResistance = RollingResistance;
+        PendingAsyncSnapshot.TireLongitudinalFriction = TireLongitudinalFriction;
+        PendingAsyncSnapshot.TireLateralFriction = TireLateralFriction;
+        PendingAsyncSnapshot.TireCorneringStiffness = TireCorneringStiffness;
+        PendingAsyncSnapshot.LateralGrip = LateralGrip;
+        PendingAsyncSnapshot.MaxLateralGripForce = MaxLateralGripForce;
+        PendingAsyncSnapshot.TireSlipReferenceSpeed = TireSlipReferenceSpeed;
+        PendingAsyncSnapshot.TireLateralForceScale = FMath::Clamp(TireLateralForceScale, 0.0f, 1.0f);
+        PendingAsyncSnapshot.FrontSteeringGripMultiplier = FrontSteeringGripMultiplier;
+        PendingAsyncSnapshot.RearSteeringGripMultiplier = RearSteeringGripMultiplier;
+        PendingAsyncSnapshot.SpeedLateralGripScale = SpeedLateralGripScale;
+        PendingAsyncSnapshot.HighSpeedGripAlpha = HighSpeedGripAlpha;
+        PendingAsyncSnapshot.HighSpeedSteeringAuthority = HighSpeedSteeringAuthority;
+        PendingAsyncSnapshot.HighSpeedFrontGripBoost = HighSpeedFrontGripBoost;
+        PendingAsyncSnapshot.SteeringLateralGripReserve = SteeringLateralGripReserve;
+        PendingAsyncSnapshot.DriveForceCenterOfMassHeightBlend = DriveForceCenterOfMassHeightBlend;
+        PendingAsyncSnapshot.LateralForceCenterOfMassHeightBlend = LateralForceCenterOfMassHeightBlend;
+        PendingAsyncSnapshot.AntiRollBarStiffness = AntiRollBarStiffness;
+        PendingAsyncSnapshot.MaxAntiRollForce = MaxAntiRollForce;
+        PendingAsyncSnapshot.GroundedPitchRollDampingTorque = GroundedPitchRollDampingTorque;
+        PendingAsyncSnapshot.MaxGroundedPitchRollDampingTorque = MaxGroundedPitchRollDampingTorque;
+        PendingAsyncSnapshot.TerrainAttitudeTorqueStrength = TerrainAttitudeTorqueStrength;
+        PendingAsyncSnapshot.TerrainAttitudeTorqueDamping = TerrainAttitudeTorqueDamping;
+        PendingAsyncSnapshot.MaxTerrainAttitudeTorque = MaxTerrainAttitudeTorque;
+        PendingAsyncSnapshot.SteeringYawRateAssist = SteeringYawRateAssist;
+        PendingAsyncSnapshot.SteeringYawDamping = SteeringYawDamping;
+        PendingAsyncSnapshot.MaxSteeringAssistTorque = MaxSteeringAssistTorque;
+        PendingAsyncSnapshot.BaseSteeringAngleRad = BaseSteeringAngle;
+        PendingAsyncSnapshot.LowSpeedSteeringYawAssistSpeed = LowSpeedSteeringYawAssistSpeed;
+        PendingAsyncSnapshot.HighSpeedYawAssistStartSpeed = HighSpeedYawAssistStartSpeed;
+        PendingAsyncSnapshot.HighSpeedYawAssistStrength = HighSpeedYawAssistStrength;
+        PendingAsyncSnapshot.SteeringSpeedForFullAssist = SteeringSpeedForFullAssist;
+        PendingAsyncSnapshot.MaxAngularVelocityRadians = MaxAngularVelocityRadians;
+        PendingAsyncSnapshot.AirborneAngularDampingTorque = AirborneAngularDampingTorque;
+        PendingAsyncSnapshot.MaxAirborneAngularDampingTorque = MaxAirborneAngularDampingTorque;
+        PendingAsyncSnapshot.bStraightLineDrive = bStraightLineDrive;
+        PendingAsyncSnapshot.bValid = (PendingAsyncSnapshot.PhysicsObject != nullptr);
     }
 }
 
@@ -4193,8 +4648,13 @@ void AVehiclePawn::ApplyGroundedPitchRollDamping(int32 GroundedWheels, float Del
         1.0f);
 
     FVector AngularVelocity = Body->GetPhysicsAngularVelocityInRadians();
+    if (AngularVelocity.ContainsNaN() || AngularVelocity.SizeSquared() > 900.0)
+    {
+        AngularVelocity = AngularVelocity.ContainsNaN() ? FVector::ZeroVector : AngularVelocity.GetClampedToMaxSize(30.0);
+        Body->SetPhysicsAngularVelocityInRadians(AngularVelocity);
+    }
     FVector YawAxis = Body->GetUpVector().GetSafeNormal();
-    if (YawAxis.IsNearlyZero())
+    if (YawAxis.ContainsNaN() || YawAxis.IsNearlyZero())
     {
         YawAxis = GravityUp;
     }
@@ -4202,12 +4662,20 @@ void AVehiclePawn::ApplyGroundedPitchRollDamping(int32 GroundedWheels, float Del
     const FVector YawAngularVelocity = YawAxis * FVector::DotProduct(AngularVelocity, YawAxis);
     FVector PitchRollAngularVelocity = AngularVelocity - YawAngularVelocity;
 
-    // Velocity-only damping: removes the loose left/right and nose-up/down sway, but does not force
-    // the chassis flat, so ramps and uneven ground still tilt the body through the suspension.
-    PitchRollAngularVelocity *= FMath::Clamp(1.0f - DampingAlpha, 0.0f, 1.0f);
-    PitchRollAngularVelocity = PitchRollAngularVelocity.GetClampedToMaxSize(FMath::Max(0.05f, MaxGroundedPitchRollAngularVelocity));
-
-    Body->SetPhysicsAngularVelocityInRadians(YawAngularVelocity + PitchRollAngularVelocity);
+    // Under Async Physics, native Chaos AngularDamping(4.2) damps pitch/roll directly on the
+    // Physics Thread without GT->PT latency; skip discrete GT angular velocity snaps.
+    const UPhysicsSettings* DampPhysSettings = UPhysicsSettings::Get();
+    if (DampPhysSettings && DampPhysSettings->bTickPhysicsAsync)
+    {
+        return;
+    }
+    const FVector TargetPitchRoll = (PitchRollAngularVelocity * FMath::Clamp(1.0f - DampingAlpha, 0.0f, 1.0f))
+        .GetClampedToMaxSize(FMath::Max(0.05f, MaxGroundedPitchRollAngularVelocity));
+    const FVector PitchRollDelta = (TargetPitchRoll - PitchRollAngularVelocity).GetClampedToMaxSize(12.0);
+    if (!PitchRollDelta.ContainsNaN() && !PitchRollDelta.IsNearlyZero())
+    {
+        Body->AddAngularImpulseInRadians(PitchRollDelta, NAME_None, true);
+    }
 }
 
 float AVehiclePawn::GetDesiredCenterHeightAboveGround() const
@@ -4308,24 +4776,32 @@ void AVehiclePawn::RestoreStoredPawnCamera(APlayerController* PlayerController, 
 void AVehiclePawn::UpdateWheelVisuals(float DeltaSeconds)
 {
     const FVector GravityUp = GetGravityUp();
-    const FTransform BodyTransform = Body ? Body->GetComponentTransform() : GetActorTransform();
-    const FVector Forward = Body ? Body->GetForwardVector() : GetActorForwardVector();
-    const FVector VisualLinearVelocity = (Body ? Body->GetPhysicsLinearVelocity() : FVector::ZeroVector);
+    const bool bHasValidBody = IsValid(Body);
+    const FTransform BodyTransform = bHasValidBody ? Body->GetComponentTransform() : GetActorTransform();
+    const FVector Forward = bHasValidBody ? Body->GetForwardVector() : GetActorForwardVector();
+    const FVector VisualLinearVelocity = bHasValidBody ? Body->GetPhysicsLinearVelocity() : FVector::ZeroVector;
     const float AbsForwardSpeed = FMath::Abs(FVector::DotProduct(VisualLinearVelocity, Forward));
-    const float SteerAlphaRaw = FMath::Clamp(AbsForwardSpeed / FMath::Max(1.0f, SteeringSpeedForFullAssist), 0.0f, 1.0f);
-    const float SteerAlpha = FMath::Pow(SteerAlphaRaw, 1.65f);
-    const float VisualHighSpeedAuthority = FMath::Clamp(
-        HighSpeedSteeringAuthorityScale * FMath::Lerp(1.0f, 1.15f, SteerAlpha),
-        1.0f,
-        2.0f);
-    const float VisualHighSpeedSteeringDegrees = FMath::Clamp(
-        HighSpeedSteeringAngleDegrees * VisualHighSpeedAuthority,
-        1.0f,
-        FMath::Max(1.0f, MaxSteeringAngleDegrees));
-    const float SteeringDegrees = SmoothedSteeringInput * FMath::Lerp(
-        MaxSteeringAngleDegrees,
-        VisualHighSpeedSteeringDegrees,
-        SteerAlpha);
+    float VisualWheelbase = 240.0f;
+    if (WheelOffsets.Num() >= 2)
+    {
+        float FrontX = WheelOffsets[0].X;
+        float RearX = FrontX;
+        for (const FVector& Offset : WheelOffsets)
+        {
+            FrontX = FMath::Max(FrontX, Offset.X);
+            RearX = FMath::Min(RearX, Offset.X);
+        }
+        VisualWheelbase = FMath::Max(80.0f, FrontX - RearX);
+    }
+    const float SafeMaxSteerDeg = FMath::Max(1.0f, MaxSteeringAngleDegrees);
+    const float HighSpeedAuth = FMath::Clamp(HighSpeedSteeringAuthorityScale, 0.75f, 1.10f);
+    const float VisualHighSpeedDeg = FMath::Clamp(HighSpeedSteeringAngleDegrees * HighSpeedAuth, 1.0f, SafeMaxSteerDeg);
+    const float VisualCharSpeed = FMath::Max(480.0f, SteeringSpeedForFullAssist * 0.42f);
+    const float VisualEffSpeed = FMath::Max(0.0f, AbsForwardSpeed - 220.0f);
+    const float VisualSteerAlpha = FMath::Clamp(1.0f - 1.0f / (1.0f + FMath::Square(VisualEffSpeed / VisualCharSpeed)), 0.0f, 1.0f);
+    const float VisualJsonDeg = FMath::Lerp(SafeMaxSteerDeg, VisualHighSpeedDeg, VisualSteerAlpha);
+    const float VisualPhysDeg = FMath::RadiansToDegrees(FMath::Atan((VisualWheelbase * 900.0f) / FMath::Max(AbsForwardSpeed * AbsForwardSpeed, 260.0f * 260.0f)));
+    const float SteeringDegrees = SmoothedSteeringInput * FMath::Clamp(FMath::Min(VisualJsonDeg, VisualPhysDeg), FMath::Min(2.4f, SafeMaxSteerDeg), SafeMaxSteerDeg);
     WheelSpinDegrees.SetNum(WheelOffsets.Num());
     WheelVisualSpringLengths.SetNum(WheelOffsets.Num());
 
@@ -4401,18 +4877,21 @@ void AVehiclePawn::UpdateWheelVisuals(float DeltaSeconds)
         }
 
         float& VisualSpringLength = WheelVisualSpringLengths[WheelIndex];
-        if (VisualSpringLength <= 0.0f || DeltaSeconds <= 0.0f || VisualSpringLength > TargetVisualSpringLength)
+        if (VisualSpringLength <= 0.0f || DeltaSeconds <= 0.0f || (VisualSpringLength - TargetVisualSpringLength) > 4.0f)
         {
-            // Upward correction is immediate so the tire never renders below the traced road surface.
+            // Snap immediately only on initialization or deep (>4 cm) road penetration.
             VisualSpringLength = TargetVisualSpringLength;
         }
         else
         {
+            const float InterpSpeed = (VisualSpringLength > TargetVisualSpringLength)
+                ? FMath::Max(0.1f, WheelVisualSuspensionInterpSpeed * 3.0f)
+                : FMath::Max(0.1f, WheelVisualSuspensionInterpSpeed);
             VisualSpringLength = FMath::FInterpTo(
                 VisualSpringLength,
                 TargetVisualSpringLength,
                 DeltaSeconds,
-                FMath::Max(0.1f, WheelVisualSuspensionInterpSpeed));
+                InterpSpeed);
         }
         const FVector WheelCenterWorld = MountWorld - WheelUp * VisualSpringLength;
         OutLocalCenter = BodyTransform.InverseTransformPosition(WheelCenterWorld);

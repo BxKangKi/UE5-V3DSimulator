@@ -39,6 +39,10 @@ public:
     void SetLoadRadiusMeters(float InLoadRadiusMeters);
     void Stop();
     bool IsRunning() const { return bRunning; }
+    /** A repeatedly unreadable .dat range is a startup failure, never an empty/successful chunk. */
+    const FString& GetInitialLoadFailure() const { return InitialLoadFailure; }
+    /** Compact game-thread diagnostic for the loading overlay's final restoration stage. */
+    FString DescribeLoadingState() const;
     bool IsInitialAreaReady() const
     {
         // A failed range remains non-ready while its throttled retry loop is active; reporting ready
@@ -77,6 +81,7 @@ public:
 
 private:
     friend class FV3DTransientChunkLifetimeTest;
+    friend class FV3DStationaryChunkRetryTest;
 
     struct FRuntimeChunk
     {
@@ -129,6 +134,7 @@ private:
     float LoadRadiusCentimeters = 51200.0f;
     uint64 Generation = 0;
     bool bRunning = false;
+    bool bInitialAreaReadyOnce = false;
     bool bStopInProgress = false;
     // Keep across Stop/Start: a nested session must wait for the current tick stack to unwind.
     bool bTickInProgress = false;
@@ -153,6 +159,9 @@ private:
     TArray<FPendingLoad> PendingLoads;
     /** Corrupt/transient reads are throttled instead of being re-enqueued every frame. */
     TMap<FWorldChunkCoordinate, double> FailedLoadRetryAt;
+    TMap<FWorldChunkCoordinate, int32> FailedLoadAttempts;
+    FString InitialLoadFailure;
+    static constexpr int32 MaxChunkReadAttempts = 3;
     /** Objects accepted while their destination chunk is still loading. */
     TArray<FPendingRegistration> PendingRegistrations;
     TMap<FGuid, TWeakObjectPtr<AActor>> CommandEntityIndex;
@@ -161,6 +170,8 @@ private:
     void RebuildDesiredChunks();
     void QueueLoad(const FWorldChunkCoordinate& Coordinate, bool bTransientBoundaryLoad);
     void PumpLoads();
+    /** Retry cooldowns advance even when the cached observer/radius snapshot is unchanged. */
+    void RetryFailedLoads();
     /** Installs one validated payload (including a known-empty cell) on the game thread. */
     void InstallLoadedChunk(const FWorldChunkCoordinate& Coordinate, bool bTransientBoundaryLoad,
         TArray<FWorldChunkObject>&& Entities);

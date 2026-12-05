@@ -16,14 +16,17 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "Model/V3DHISMChunkPolicy.h"
+#include "Model/V3DAsyncTreeBuildPolicy.h"
 #include "Components/LightComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/ShapeComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Model/V3DMeshRendering.h"
+#include "UObject/StrongObjectPtr.h"
 
 AInstancedMeshActor::AInstancedMeshActor()
 {
+    Tags.AddUnique(TEXT("WeatherStaticRoof"));
     PrimaryActorTick.bCanEverTick = false;
     SetReplicates(false);
 
@@ -206,7 +209,12 @@ bool AInstancedMeshActor::AddNodeInstances(TConstArrayView<FWorldPreparedInstanc
     OutAdded.Reset();
     if (bRuntimeResourcesReleased || !LoadedNodes.IsValid() || !IsValid(MeshComponent) || !IsValid(MeshComponent->GetStaticMesh())) return false;
     TSet<FName> Seen;
-    TArray<const FWorldPreparedInstance*> Rows;
+    TArray<const FWorldPreparedInstance*, TInlineAllocator<16>> Rows;
+    // The batch size is known. One reservation avoids repeated hash-table/array
+    // growth while registering a full HISM page; tiny batches keep row storage inline.
+    Seen.Reserve(Instances.Num());
+    Rows.Reserve(Instances.Num());
+    OutAdded.Reserve(Instances.Num());
     // Reject invalid/duplicate input before mutating components or slot bookkeeping.
     for (const auto& Row : Instances)
     {
@@ -382,27 +390,86 @@ bool AInstancedMeshActor::RemoveNodeInstance(const FName NodeName)
 bool AInstancedMeshActor::FlushInstanceRenderUpdates(const bool bFinalize)
 {
     check(IsInGameThread());
-    int32 BuildsStarted = 0;
+    FName PageToBuild = NAME_None;
     for (auto It = DirtyPages.CreateIterator(); It; ++It)
     {
         auto* Component = ChunkComponents.FindRef(*It).Get();
-        if (!IsValid(Component)) { It.RemoveCurrent(); continue; }
+        if (!IsValid(Component) || Component->GetNumInstances() <= 0 || !IsValid(Component->GetStaticMesh()))
+        {
+            It.RemoveCurrent();
+            continue;
+        }
+        if (Component->IsTreeFullyBuilt()) { It.RemoveCurrent(); continue; }
         if (Component->IsAsyncBuilding()) continue;
         if (!bFinalize && Component->GetNumInstances() < V3DHISMChunkPolicy::MaxInstancesPerComponent) continue;
-        // No synchronous BuildTree, task waits, or per-instance automatic rebuilds.
-        Component->BuildTreeIfOutdated(true, false);
-        It.RemoveCurrent();
-        if (++BuildsStarted >= 1) break;
+        PageToBuild = *It;
+        break;
+    }
+    // Engine-side mesh compilation or bounds updates can invalidate an HISM cluster tree after
+    // its page was already removed from DirtyPages. During finalization, rediscover any such
+    // unbuilt component so AreChunkTreesReady() cannot wait forever with an empty DirtyPages set.
+    if (bFinalize && PageToBuild.IsNone())
+    {
+        for (const auto& Pair : ChunkComponents)
+        {
+            auto* Component = Pair.Value.Get();
+            if (!IsValid(Component) || Component->GetNumInstances() <= 0 || !IsValid(Component->GetStaticMesh())) continue;
+            if (Component->IsTreeFullyBuilt() || Component->IsAsyncBuilding()) continue;
+            DirtyPages.Add(Pair.Key);
+            PageToBuild = Pair.Key;
+            break;
+        }
+    }
+    if (!PageToBuild.IsNone())
+    {
+        const TWeakObjectPtr<UHierarchicalInstancedStaticMeshComponent> Component = ChunkComponents.FindRef(PageToBuild).Get();
+        const TStrongObjectPtr<UHierarchicalInstancedStaticMeshComponent> BuildPin(Component.Get());
+        if (BuildPin.IsValid())
+        {
+            const auto Result = V3DAsyncTreeBuildPolicy::Advance(*BuildPin.Get(), true);
+            if (Result == V3DAsyncTreeBuildPolicy::EResult::Complete && Component.IsValid()
+                && ChunkComponents.FindRef(PageToBuild).Get() == Component.Get()) DirtyPages.Remove(PageToBuild);
+        }
     }
     return DirtyPages.IsEmpty();
 }
 
+void AInstancedMeshActor::ForceCompleteChunkTrees()
+{
+    check(IsInGameThread());
+    TArray<FName, TInlineAllocator<8>> Keys;
+    ChunkComponents.GetKeys(Keys);
+    for (const FName PageKey : Keys)
+    {
+        auto* Component = ChunkComponents.FindRef(PageKey).Get();
+        if (!IsValid(Component) || Component->GetNumInstances() <= 0 || !IsValid(Component->GetStaticMesh()))
+        {
+            DirtyPages.Remove(PageKey);
+            continue;
+        }
+        if (!Component->IsTreeFullyBuilt() && !Component->IsAsyncBuilding())
+        {
+            const TStrongObjectPtr<UHierarchicalInstancedStaticMeshComponent> BuildPin(Component);
+            BuildPin->BuildTreeIfOutdated(false, true);
+        }
+        if (IsValid(ChunkComponents.FindRef(PageKey).Get())
+            && ChunkComponents.FindRef(PageKey)->IsTreeFullyBuilt())
+        {
+            DirtyPages.Remove(PageKey);
+        }
+    }
+}
+
 bool AInstancedMeshActor::AreChunkTreesReady() const
 {
-    if (!DirtyPages.IsEmpty()) return false;
     for (const auto& Pair : ChunkComponents)
-        if (IsValid(Pair.Value.Get()) && !Pair.Value->IsTreeFullyBuilt()) return false;
-    return true;
+    {
+        const auto* Component = Pair.Value.Get();
+        if (!IsValid(Component) || Component->GetNumInstances() <= 0 || !IsValid(Component->GetStaticMesh()))
+            continue;
+        if (!Component->IsTreeFullyBuilt()) return false;
+    }
+    return DirtyPages.IsEmpty();
 }
 
 bool AInstancedMeshActor::HasDynamicComponents(const FName NodeName) const
@@ -423,30 +490,28 @@ void AInstancedMeshActor::StoreDynamicComponents(const FName NodeName, FComponen
 void AInstancedMeshActor::DestroyDynamicComponents(const FName NodeName)
 {
     check(IsInGameThread());
-    FComponentGroup* Group = DynamicComponentMap.Find(NodeName);
-    if (!Group)
-    {
-        return;
-    }
-
-    const auto DestroyOwnedComponent = [this](UActorComponent* Component)
-    {
-        if (IsValid(Component))
-        {
-            RemoveInstanceComponent(Component);
-            Component->UnregisterComponent();
-            Component->DestroyComponent();
-        }
-    };
-    for (UShapeComponent* Collider : Group->Colliders)
-    {
-        DestroyOwnedComponent(Collider);
-    }
-    for (ULightComponent* Light : Group->Lights)
-    {
-        DestroyOwnedComponent(Light);
-    }
+    FComponentGroup* Existing = DynamicComponentMap.Find(NodeName);
+    if (!Existing) return;
+    // Move the arrays, then remove before firing component callbacks. This avoids both
+    // copying attachments and iterating map storage that recursive teardown can free.
+    FComponentGroup Group = MoveTemp(*Existing);
     DynamicComponentMap.Remove(NodeName);
+    TArray<TStrongObjectPtr<UActorComponent>, TInlineAllocator<8>> Components;
+    Components.Reserve(Group.Colliders.Num() + Group.Lights.Num());
+    for (UShapeComponent* Collider : Group.Colliders)
+        if (IsValid(Collider)) Components.Emplace(Collider);
+    for (ULightComponent* Light : Group.Lights)
+        if (IsValid(Light)) Components.Emplace(Light);
+    const TWeakObjectPtr<AInstancedMeshActor> WeakOwner(this);
+    for (const TStrongObjectPtr<UActorComponent>& Pin : Components)
+    {
+        UActorComponent* Component = Pin.Get();
+        if (!IsValid(Component)) continue;
+        if (AInstancedMeshActor* Owner = WeakOwner.Get()) Owner->RemoveInstanceComponent(Component);
+        // DestroyComponent unregisters itself. Avoid a separate unregister callback
+        // followed by dereferencing a component that that callback may have destroyed.
+        Component->DestroyComponent();
+    }
 }
 
 void AInstancedMeshActor::ReleaseRuntimeResources()

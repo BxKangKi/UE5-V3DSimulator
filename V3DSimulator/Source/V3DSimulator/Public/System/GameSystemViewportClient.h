@@ -18,4 +18,9 @@ class V3DSIMULATOR_API UGameSystemViewportClient : public UGameViewportClient
 
 public:
 	virtual bool InputKey(const FInputKeyEventArgs& EventArgs) override;
+	virtual EMouseCursor::Type GetCursor(FViewport* InViewport, int32 X, int32 Y) override;
+	virtual void ReceivedFocus(FViewport* InViewport) override;
+
+private:
+	void ReassertVisibleCursorIfNeeded();
 };

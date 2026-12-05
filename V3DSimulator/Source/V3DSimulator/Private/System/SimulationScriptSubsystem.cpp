@@ -72,8 +72,8 @@ void USimulationScriptSubsystem::Configure(FV3DSimulationCommandConfig Config)
     LastTriggerErrors.SetNum(Triggers.Num());
     bool bAnyEnabled = false;
     for (const auto& Trigger : Triggers) bAnyEnabled |= Trigger.bEnabled;
-    if (bAnyEnabled && GetWorld()->GetNetMode() != NM_Client)
-        GetWorld()->GetTimerManager().SetTimer(TriggerTimer, this, &USimulationScriptSubsystem::PollTriggers, 0.1f, true);
+    if (UWorld* World = GetWorld(); bAnyEnabled && World && World->GetNetMode() != NM_Client)
+        World->GetTimerManager().SetTimer(TriggerTimer, this, &USimulationScriptSubsystem::PollTriggers, 0.1f, true);
 }
 
 void USimulationScriptSubsystem::Reset()
@@ -210,7 +210,9 @@ bool USimulationScriptSubsystem::ExecuteDefinition(APlayerController* Controller
         }
         else if (Action.Type == EV3DCommandAction::SoundEvent)
         {
-            if (!GetWorld()->GetSubsystem<USoundEventSubsystem>()->HasEvent(Action.Event))
+            const UWorld* SoundWorld = GetWorld();
+            const USoundEventSubsystem* SoundEvents = SoundWorld ? SoundWorld->GetSubsystem<USoundEventSubsystem>() : nullptr;
+            if (!SoundEvents || !SoundEvents->HasEvent(Action.Event))
             { Message = TEXT("Unknown sound event: ") + Action.Event.ToString(); return false; }
         }
         else if (!PhysicsRoot(Actor) && (!CharacterMovement(Actor) || Action.bAngular))
@@ -266,8 +268,13 @@ bool USimulationScriptSubsystem::ExecuteDefinition(APlayerController* Controller
                 }
                 if (auto* Body = PhysicsRoot(Actor))
                 {
-                    Body->SetPhysicsLinearVelocity(Velocity);
-                    if (Action.bAngular) Body->SetPhysicsAngularVelocityInDegrees(Action.Angular);
+                    const FVector SafeLinVel = Velocity.ContainsNaN() ? FVector::ZeroVector : Velocity.GetClampedToMaxSize(12000.0);
+                    Body->SetPhysicsLinearVelocity(SafeLinVel);
+                    if (Action.bAngular)
+                    {
+                        const FVector SafeAngDeg = Action.Angular.ContainsNaN() ? FVector::ZeroVector : Action.Angular.GetClampedToMaxSize(1800.0);
+                        Body->SetPhysicsAngularVelocityInDegrees(SafeAngDeg);
+                    }
                     Body->WakeAllRigidBodies();
                 }
                 else if (auto* Movement = CharacterMovement(Actor); Movement && !Action.bAngular) Movement->Velocity = Velocity;
@@ -303,8 +310,12 @@ bool USimulationScriptSubsystem::Evaluate(const FV3DCommandCondition& Condition,
         case EV3DCommandMetric::Distance: Value = FVector::Distance(Actor->GetActorLocation(), Condition.Point); break;
         case EV3DCommandMetric::PositionZ: Value = Actor->GetActorLocation().Z; break;
         case EV3DCommandMetric::Biome:
-            Value = GetWorld()->GetSubsystem<UWorldEnvironmentSubsystem>()->IsPointInBiome(Condition.Biome, Actor->GetActorLocation()) ? 1 : 0;
+        {
+            const UWorld* EnvWorld = GetWorld();
+            const UWorldEnvironmentSubsystem* EnvSys = EnvWorld ? EnvWorld->GetSubsystem<UWorldEnvironmentSubsystem>() : nullptr;
+            Value = (EnvSys && EnvSys->IsPointInBiome(Condition.Biome, Actor->GetActorLocation())) ? 1 : 0;
             break;
+        }
         default: break;
         }
     }
@@ -312,12 +323,13 @@ bool USimulationScriptSubsystem::Evaluate(const FV3DCommandCondition& Condition,
 }
 void USimulationScriptSubsystem::PollTriggers()
 {
-    if (!IsReady() || Triggers.IsEmpty() || bExecuting) return;
+    UWorld* World = GetWorld();
+    if (!World || !IsReady() || Triggers.IsEmpty() || bExecuting) return;
     const double Now = FPlatformTime::Seconds();
-    if (StartedAt < 0) StartedAt = GetWorld()->GetTimeSeconds();
-    const double Elapsed = GetWorld()->GetTimeSeconds() - StartedAt;
+    if (StartedAt < 0) StartedAt = World->GetTimeSeconds();
+    const double Elapsed = World->GetTimeSeconds() - StartedAt;
     const uint64 PollGeneration = Generation;
-    APlayerController* Controller = GetWorld()->GetFirstPlayerController();
+    APlayerController* Controller = World->GetFirstPlayerController();
     int32 Executions = 0;
     for (int32 Checked = 0, Count = Triggers.Num(); Checked < Count; ++Checked)
     {

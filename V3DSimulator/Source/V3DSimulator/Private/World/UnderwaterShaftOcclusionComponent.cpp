@@ -190,7 +190,7 @@ bool UUnderwaterShaftOcclusionComponent::EnsureResources()
         Capture->ShowFlags.SetBloom(false);
         Capture->ShowFlags.SetEyeAdaptation(false);
         Capture->ShowFlags.SetTemporalAA(false);
-        GetOwner()->AddInstanceComponent(Capture);
+        if (AActor* OwnerActor = GetOwner()) OwnerActor->AddInstanceComponent(Capture);
         Capture->RegisterComponent();
         Captures.Add(Capture);
     }

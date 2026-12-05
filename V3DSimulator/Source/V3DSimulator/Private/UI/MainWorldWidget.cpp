@@ -32,6 +32,8 @@
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
 #include "Engine/Texture2D.h"
+#include "Engine/GameViewportClient.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
 #include "Engine/World.h"
 #include "GameMode/MainGameMode.h"
@@ -313,6 +315,11 @@ void UMainWorldWidget::ApplyProjectSelectionInputMode(UUserWidget* FocusWidget) 
         return;
     }
 
+    PlayerController->SetShowMouseCursor(true);
+    PlayerController->CurrentMouseCursor = EMouseCursor::Default;
+    PlayerController->bEnableClickEvents = true;
+    PlayerController->bEnableMouseOverEvents = true;
+
     FInputModeUIOnly InputMode;
     // UIOnly logs an engine error if the requested Slate widget cannot accept keyboard focus.
     // Mouse-only menu/loading roots do not need explicit focus.
@@ -322,7 +329,18 @@ void UMainWorldWidget::ApplyProjectSelectionInputMode(UUserWidget* FocusWidget) 
     }
     InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
     PlayerController->SetInputMode(InputMode);
-    PlayerController->bShowMouseCursor = true;
+
+    if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+    {
+        ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+        ViewportClient->SetMouseLockMode(EMouseLockMode::DoNotLock);
+        ViewportClient->SetHideCursorDuringCapture(false);
+    }
+    if (FSlateApplication::IsInitialized())
+    {
+        FSlateApplication::Get().ReleaseAllPointerCapture();
+        FSlateApplication::Get().QueryCursor();
+    }
 }
 
 void UMainWorldWidget::ExecuteRefreshWorldSelectionData()

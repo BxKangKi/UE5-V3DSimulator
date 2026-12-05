@@ -46,6 +46,8 @@ public:
     UFUNCTION(BlueprintPure, Category="Water")
     bool IsGlobalOcean() const { return bGlobalOcean; }
 
+    UBoxComponent* GetWaterCollisionBox() const { return Collision.Get(); }
+
     static void CheckOverlappingWater(AActor *Target);
 
     /** Returns the configured global-ocean level without consulting collision or exclusion volumes. */

@@ -216,6 +216,10 @@ void ACharacterController::BeginPlay()
 {
     const FScopedSimulatorLoadCheckpoint Checkpoint(TEXT("Character.BeginPlay: ") + GetName());
     Super::BeginPlay();
+    if (USkeletalMeshComponent* SkelMesh = GetMesh())
+    {
+        SkelMesh->SetReceivesDecals(false);
+    }
     if (UV3DSimulatorAssetRegistry* Registry = UV3DSimulatorGameInstance::GetAssetRegistryFromContext(this))
     {
         // These authored pawn defaults can also load before GameMode's BeginPlay. Record each
@@ -481,11 +485,11 @@ bool ACharacterController::CommitRuntimeCharacterResources(
 
 void ACharacterController::ReleaseRuntimeCharacterResources(bool bRestoreDefaultMesh)
 {
-    RuntimeModelAnimations.Reset();
     if (!ensureMsgf(IsInGameThread(), TEXT("ReleaseRuntimeCharacterResources must run on the game thread")))
     {
         return;
     }
+    RuntimeModelAnimations.Reset();
 
     USkeletalMeshComponent* MeshComp = GetMesh();
     if (!IsValid(MeshComp))
@@ -625,6 +629,7 @@ void ACharacterController::OnLoadCompleted(bool Result)
 
 void ACharacterController::PrepareForMeshReload()
 {
+    if (!ensureMsgf(IsInGameThread(), TEXT("PrepareForMeshReload must run on the game thread"))) return;
     ResetFootstepRequests();
     USkeletalMeshComponent* MeshComp = GetMesh();
     if (!IsValid(MeshComp))
@@ -645,6 +650,11 @@ void ACharacterController::PrepareForMeshReload()
 
     MeshComp->bPauseAnims = true;
     MeshComp->SetComponentTickEnabled(false);
+    // Disabling future ticks does not join work already queued this frame.
+    // Drain it before animation instances, bone maps or physics bodies change;
+    // otherwise their storage can be replaced while a worker still reads it.
+    MeshComp->HandleExistingParallelEvaluationTask(true, true);
+    if (!IsValid(MeshComp)) return;
     MeshComp->SetAllBodiesSimulatePhysics(false);
     MeshComp->SetSimulatePhysics(false);
     MeshComp->PutAllRigidBodiesToSleep();
@@ -1005,7 +1015,8 @@ void ACharacterController::HandleCapsulePhysicsHit(UPrimitiveComponent* HitCompo
         VelocityDelta += GravityUp * UpwardVelocity;
     }
 
-    if (!VelocityDelta.IsNearlyZero())
+    VelocityDelta = VelocityDelta.GetClampedToMaxSize(2500.0);
+    if (!VelocityDelta.ContainsNaN() && !VelocityDelta.IsNearlyZero())
     {
         Movement->AddImpulse(VelocityDelta, true);
         LastPhysicsObjectImpactTime = Now;
@@ -1030,6 +1041,16 @@ void ACharacterController::UpdateFromGameUpdate(float DeltaSeconds)
     {
         PhysicsInteractionRefreshAccumulator = 0.0f;
         RefreshMassAwarePhysicsInteraction(false);
+    }
+
+    // Unified global physics velocity ceiling (12000 cm/s) across all characters, vehicles, and props.
+    if (Movement->Velocity.ContainsNaN())
+    {
+        Movement->Velocity = FVector::ZeroVector;
+    }
+    else if (Movement->Velocity.SizeSquared() > FMath::Square(12000.0))
+    {
+        Movement->Velocity = Movement->Velocity.GetClampedToMaxSize(12000.0);
     }
 
     if (FVector::DotProduct(GetVelocity(), -Movement->GetGravityDirection()) <= 0.0f)

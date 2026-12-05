@@ -1,84 +1,69 @@
 #pragma once
-
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "WeatherRuntimeActor.generated.h"
-
-class UMaterialInstanceDynamic;
-class UMaterialParameterCollection;
+class UMaterialInterface;
 class UNiagaraComponent;
 class USceneCaptureComponent2D;
-class UPostProcessComponent;
-class USceneComponent;
-
+class UDecalComponent;
+class UWeatherSurfaceComponent;
+struct FWeatherWaterBox;
+class UWeatherPrecipitationComponent;
 UCLASS(BlueprintType)
 class SHADERLIBRARY_API AWeatherRuntimeActor : public AActor
 {
     GENERATED_BODY()
-
 public:
     AWeatherRuntimeActor();
-
     UFUNCTION(BlueprintCallable, Category="Weather")
     void ConfigureWeather(const FString& InPreset, float InIntensity, USceneComponent* InCamera);
-
     UFUNCTION(BlueprintCallable, Category="Weather")
     void SetWeatherCamera(USceneComponent* InCamera);
-
     UFUNCTION(BlueprintPure, Category="Weather")
-    float GetSurfaceCoverage() const { return SurfaceCoverage; }
-
+    float GetSurfaceCoverage() const;
+    void SetSurfaceMaterial(UMaterialInterface* Material);
+    void SetRenderRadius(float Cm);
+    void SetWaterBounds(const TArray<FWeatherWaterBox>& InBounds);
+    bool HasSurfaceDeposits() const;
 protected:
+    virtual void PostInitializeComponents() override;
     virtual void BeginPlay() override;
-    virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
     virtual void Tick(float DeltaSeconds) override;
-
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Weather|Capture")
     TObjectPtr<USceneCaptureComponent2D> SceneCapture;
-
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Weather|Niagara")
     TObjectPtr<UNiagaraComponent> Niagara;
-
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Weather|PostProcess")
-    TObjectPtr<UPostProcessComponent> PostProcess;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Capture", meta=(ClampMin="100.0", Units="cm"))
-    float CaptureOrthoWidth = 12100.0f;
-
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Capture", meta=(ClampMin="0.0", Units="cm"))
-    float CaptureMaxViewDistance = 1048576.0f;
-
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Weather|Surface")
+    TObjectPtr<UDecalComponent> SurfaceDecal;
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Weather|Surface")
+    TObjectPtr<UWeatherSurfaceComponent> Surface;
+    /** Height of the overhead precipitation source above the observer. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Capture", meta=(Units="cm"))
-    float CaptureHeightOffset = 1500.0f;
-
+    float CaptureHeightOffset = 1500.f;
+    /** Horizontal particle radius; the surface decal still follows the world's full render distance. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Particles", meta=(ClampMin="30",ClampMax="500",Units="m"))
+    float PrecipitationRadiusMeters = 160.f;
+    // Keep the existing Blueprint tuning properties. The units are normalized surface
+    // stock per second; the new defaults leave a visible meltwater and drying interval.
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Surface", meta=(ClampMin="0.0"))
-    float WetnessRiseRate = 0.42f;
-
+    float WetnessRiseRate = .34f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Surface", meta=(ClampMin="0.0"))
-    float WetnessDryRate = 0.06f;
-
+    float WetnessDryRate = .34f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Surface", meta=(ClampMin="0.0"))
-    float SnowAccumulationRate = 0.16f;
-
+    float SnowAccumulationRate = .34f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Weather|Surface", meta=(ClampMin="0.0"))
-    float SnowMeltRate = 0.018f;
+    float SnowMeltRate = .34f;
 
 private:
-    void UpdateRainCaptureParameters();
-    void UpdateWeatherPostProcess();
+    void ApplyCustomRainSettings();
+    UPROPERTY() TObjectPtr<UWeatherPrecipitationComponent> Precipitation;
+    float RenderRadiusCm=819200.f;
     TWeakObjectPtr<USceneComponent> WeatherCamera;
-
-    UPROPERTY(Transient)
-    TObjectPtr<UMaterialInstanceDynamic> WeatherPostProcessMID;
-
-    UPROPERTY(Transient)
-    TObjectPtr<UMaterialParameterCollection> CachedPostProcessMPC;
-
-    FString WeatherPreset = TEXT("Rain");
-    float WeatherIntensity = 0.0f;
-    float SurfaceCoverage = 0.0f;
-    float LastAppliedCoverage = -1.0f;
-    float LastAppliedIntensity = -1.0f;
-    int32 LastAppliedSnowMode = -1;
-    bool bTriedLoadPostProcessMPC = false;
+    FVector LastObserver = FVector::ZeroVector;
+    bool bHasObserver = false;
+    bool bSnow = false;
+    bool bUseCustomRain = false;
+    bool bRetireWhenDry = false;
+    float Intensity = 0.f;
+    float VisualIntensity = 0.f;
 };

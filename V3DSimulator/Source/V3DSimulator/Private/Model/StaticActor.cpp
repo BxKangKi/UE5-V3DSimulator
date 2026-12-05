@@ -284,6 +284,7 @@ namespace StaticActorPrivate
 
 AStaticActor::AStaticActor()
 {
+    Tags.AddUnique(TEXT("WeatherStaticRoof"));
     GravityField = CreateDefaultSubobject<UGravityFieldComponent>(TEXT("GravityField"));
     PrimaryActorTick.bCanEverTick = false;
     Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
@@ -1086,6 +1087,18 @@ bool AStaticActor::IsMeshGroupUnavailable(const FName GroupName) const
 {
     const FV3DMeshGroupRecovery* Recovery = MeshGroupRecovery.Find(GroupName);
     return Recovery && Recovery->IsUnavailable();
+}
+
+FString AStaticActor::DescribeStreamingState() const
+{
+    check(IsInGameThread());
+    int32 PendingTrees = 0;
+    for (const auto& Pair : OwnedInstancedMeshActors)
+        if (IsValid(Pair.Value) && !Pair.Value->AreChunkTreesReady()) ++PendingTrees;
+    return FString::Printf(TEXT("async=%d actions=%d queuedGroups=%d treeGroups=%d retry=%d metadataRetry=%d"),
+        bAsyncLoading, ActiveStreamActions.Num(),
+        FMath::Max(0, PendingStreamGroupNames.Num() - PendingStreamGroupIndex),
+        PendingTrees, StreamingRetry.HasFailedAttempt(), bReloadMetadataOnRetry);
 }
 
 int32 AStaticActor::GetUnavailableMeshGroupCount() const

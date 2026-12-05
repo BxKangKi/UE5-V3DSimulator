@@ -1,8 +1,8 @@
 // Copyright © 2026 BxKangKi. Licensed under the MIT License.
 #include "NativeWidgetDesignerLibrary.h"
-#include "HumanoidAnimationBindings.h"
 
 #include "Containers/Ticker.h"
+#include "HAL/IConsoleManager.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
 #include "Engine/Blueprint.h"
@@ -27,9 +27,8 @@ class FV3DSimulatorEditorModule final : public IModuleInterface
 public:
     virtual void StartupModule() override
     {
-        // Runs before interactive use and before commandlet cooking, once per schema change.
-        if (GEngine) HumanoidAnimationBindings::Upgrade();
-        else AnimationBindingHandle = FCoreDelegates::GetOnPostEngineInit().AddStatic(&HumanoidAnimationBindings::Upgrade);
+        // Asset generation/migration is strictly command-driven (V3D.GenerateAllAssets or individual V3D.* commands)
+        // so generator files can be deleted immediately after generating assets with zero edits here.
 
         if (IsRunningCommandlet()) return;
         bRegistered = true;
@@ -53,7 +52,6 @@ public:
 
     virtual void ShutdownModule() override
     {
-        FCoreDelegates::GetOnPostEngineInit().Remove(AnimationBindingHandle);
         if (!bRegistered) return;
         FKismetEditorUtilities::UnregisterAutoBlueprintNodeCreation(this);
         FCoreDelegates::GetOnPostEngineInit().Remove(PostEngineInitHandle);
@@ -136,7 +134,6 @@ private:
     }
 
     TWeakObjectPtr<UAssetEditorSubsystem> AssetEditors;
-    FDelegateHandle AnimationBindingHandle;
     FDelegateHandle OpeningHandle;
     FDelegateHandle PostEngineInitHandle;
     FDelegateHandle PropertyChangedHandle;
@@ -144,6 +141,30 @@ private:
     TSet<TWeakObjectPtr<UWidgetBlueprint>> PendingRefresh;
     bool bRegistered = false;
 };
+
+static FAutoConsoleCommand GRunAllV3DAssetGeneratorsCommand(
+    TEXT("V3D.GenerateAllAssets"),
+    TEXT("Runs all installed V3D editor asset generation/upgrade commands in order (no-op for any deleted generator)."),
+    FConsoleCommandDelegate::CreateLambda([]()
+    {
+        static const TCHAR* Commands[] =
+        {
+            TEXT("V3D.UpgradeShaderLibraryMPC"),
+            TEXT("V3D.GenerateWeatherAssets"),
+            TEXT("V3D.RepairWeatherMaterial"),
+            TEXT("V3D.UpgradeHumanoidAnimBindings"),
+        };
+        for (const TCHAR* Name : Commands)
+        {
+            if (IConsoleObject* Obj = IConsoleManager::Get().FindConsoleObject(Name))
+            {
+                if (IConsoleCommand* Cmd = Obj->AsCommand())
+                {
+                    Cmd->Execute(TArray<FString>(), nullptr, *GLog);
+                }
+            }
+        }
+    }));
 
 IMPLEMENT_MODULE(FV3DSimulatorEditorModule, V3DSimulatorEditor)
 #undef LOCTEXT_NAMESPACE

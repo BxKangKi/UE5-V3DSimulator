@@ -70,6 +70,12 @@ bool FLevelCloudSettings::FromJson(const TSharedPtr<FJsonObject>& Json)
     Json->TryGetNumberField(TEXT("Opacity"), Opacity);
     Json->TryGetNumberField(TEXT("WindSpeed"), WindSpeed);
     WorldDataJson::TryGetColor(Json, TEXT("Tint"), Tint);
+    Json->TryGetBoolField(TEXT("bUseWeatherDefaults"), bUseWeatherDefaults);
+    bHasRainCoverageOverride = Json->TryGetNumberField(TEXT("RainCoverage"), RainCoverage);
+    bHasRainDensityOverride = Json->TryGetNumberField(TEXT("RainDensity"), RainDensity);
+    bHasRainOpacityOverride = Json->TryGetNumberField(TEXT("RainOpacity"), RainOpacity);
+    bHasRainTintOverride = Json->HasField(TEXT("RainTint"));
+    if (bHasRainTintOverride) { WorldDataJson::TryGetColor(Json, TEXT("RainTint"), RainTint); }
     return true;
 }
 

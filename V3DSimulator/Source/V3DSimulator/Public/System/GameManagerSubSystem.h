@@ -606,6 +606,10 @@ private:
     FString CurrentWorldName;
     FVector PlayerLocation = FVector::ZeroVector;
     float LoadingStatus = 0.0f;
+    /** Wall-clock logging only: a slow shader/mesh build must not fake completion at a timeout. */
+    double NextWorldLoadDiagnosticAt = 0.0;
+    double SavedSceneInitialWaitStartedAt = 0.0;
+    double WorldSystemsStallStartedAt = 0.0;
     int32 TotalSumFPS = 0;
     int32 TotalCountFPS = 0;
     FString GetHardwareInfoText(FString InString);
@@ -693,6 +697,8 @@ private:
 
     UPROPERTY(Transient)
     TSubclassOf<AActor> RainWeatherActorClass;
+
+    UPROPERTY(Transient) TObjectPtr<UMaterialInterface> WeatherSurfaceDecalMaterial;
 
     UPROPERTY(Transient)
     FTransform OceanTransform;

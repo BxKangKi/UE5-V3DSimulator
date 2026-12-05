@@ -1,4 +1,7 @@
 #include "ShaderLibraryModule.h"
+#if WITH_EDITOR
+#include "HAL/IConsoleManager.h"
+#endif
 
 #include "Interfaces/IPluginManager.h"
 #include "HAL/FileManager.h"
@@ -55,11 +58,13 @@ void FShaderLibraryModule::StartupModule()
 #endif
     AddShaderSourceDirectoryMapping(TEXT("/Plugin/ShaderLibrary"), ShaderDirectory);
 #if WITH_EDITOR
-    // Content packages cannot be loaded during PostConfigInit. Upgrade the existing asset only
-    // after the engine is initialized; packaged games use the resulting cooked collection.
-    if (GEngine) EnsureShaderLibraryParameters();
-    else PostEngineInitHandle = FCoreDelegates::GetOnPostEngineInit().AddRaw(
-        this, &FShaderLibraryModule::EnsureShaderLibraryParameters);
+    // Asset mutation is strictly on-demand via console command V3D.UpgradeShaderLibraryMPC
+    // instead of running automatically on every editor startup.
+    UpgradeMpcCommand = IConsoleManager::Get().RegisterConsoleCommand(
+        TEXT("V3D.UpgradeShaderLibraryMPC"),
+        TEXT("Upgrades and saves /ShaderLibrary/MPC_ShaderLibrary with required weather/water parameters."),
+        FConsoleCommandDelegate::CreateRaw(this, &FShaderLibraryModule::EnsureShaderLibraryParameters),
+        ECVF_Default);
 #endif
     UE_LOG(LogShaderLibraryModule, Log, TEXT("Registered shader source mapping /Plugin/ShaderLibrary -> %s"), *ShaderDirectory);
 }
@@ -68,6 +73,11 @@ void FShaderLibraryModule::ShutdownModule()
 {
 #if WITH_EDITOR
     FCoreDelegates::GetOnPostEngineInit().Remove(PostEngineInitHandle);
+    if (UpgradeMpcCommand)
+    {
+        IConsoleManager::Get().UnregisterConsoleObject(UpgradeMpcCommand);
+        UpgradeMpcCommand = nullptr;
+    }
 #endif
 }
 
@@ -84,60 +94,77 @@ void FShaderLibraryModule::EnsureShaderLibraryParameters()
     }
 
     const FName ParameterName(TEXT("MaxRenderDistance"));
-    const bool bAddDistance = !Collection->GetParameterId(ParameterName).IsValid();
-    const FName RemovedParameter(TEXT("CelShadingMode"));
+    const FName RemovedParameter(TEXT("CelShadowSteps"));
     const bool bRemoveCel = Collection->GetParameterId(RemovedParameter).IsValid();
 
-    const FName FoliageVectorNames[] = {
-        TEXT("FoliageInteractor0"),
-        TEXT("FoliageInteractor1"),
-        TEXT("FoliageInteractor2"),
-        TEXT("FoliageInteractor3")
+    const TPair<FName, float> RequiredScalars[] = {
+        { ParameterName, 819200.0f },
+        { FName(TEXT("SkyboxCloudEnabled")), 1.0f },
+        { FName(TEXT("SkyboxCloudDensity")), 1.0f },
+        { FName(TEXT("SkyboxCloudSpeed")), 0.25f }
     };
-    bool bAddFoliageVectors = false;
-    for (const FName& VecName : FoliageVectorNames)
+    bool bAddScalars = false;
+    for (const auto& Entry : RequiredScalars)
     {
-        if (!Collection->GetParameterId(VecName).IsValid())
+        if (!Collection->GetParameterId(Entry.Key).IsValid())
         {
-            bAddFoliageVectors = true;
+            bAddScalars = true;
             break;
         }
     }
 
-    if (!bAddDistance && !bRemoveCel && !bAddFoliageVectors) return;
+    const TPair<FName, FLinearColor> RequiredVectors[] = {
+        { FName(TEXT("FoliageInteractor0")), FLinearColor(0.0f, 0.0f, 0.0f, 0.0f) },
+        { FName(TEXT("FoliageInteractor1")), FLinearColor(0.0f, 0.0f, 0.0f, 0.0f) },
+        { FName(TEXT("FoliageInteractor2")), FLinearColor(0.0f, 0.0f, 0.0f, 0.0f) },
+        { FName(TEXT("FoliageInteractor3")), FLinearColor(0.0f, 0.0f, 0.0f, 0.0f) },
+        { FName(TEXT("SkyboxCloudStrength")), FLinearColor(0.55f, 0.35f, 0.20f, 0.15f) }
+    };
+    bool bAddVectors = false;
+    for (const auto& Entry : RequiredVectors)
+    {
+        if (!Collection->GetParameterId(Entry.Key).IsValid())
+        {
+            bAddVectors = true;
+            break;
+        }
+    }
+
+    if (!bAddScalars && !bRemoveCel && !bAddVectors) return;
 
     Collection->Modify();
-    if (bAddDistance || bRemoveCel)
+    if (bAddScalars || bRemoveCel)
     {
         FProperty* ScalarProperty = FindFProperty<FProperty>(UMaterialParameterCollection::StaticClass(),
             GET_MEMBER_NAME_CHECKED(UMaterialParameterCollection, ScalarParameters));
         Collection->PreEditChange(ScalarProperty);
         Collection->ScalarParameters.RemoveAll([RemovedParameter](const FCollectionScalarParameter& Item)
             { return Item.ParameterName == RemovedParameter; });
-        if (bAddDistance)
+        for (const auto& Entry : RequiredScalars)
         {
+            if (Collection->GetParameterId(Entry.Key).IsValid()) continue;
             FCollectionScalarParameter Parameter;
-            Parameter.ParameterName = ParameterName;
+            Parameter.ParameterName = Entry.Key;
+            Parameter.DefaultValue = Entry.Value;
             Parameter.Id = FGuid::NewGuid();
-            Parameter.DefaultValue = 819200.0f;
             Collection->ScalarParameters.Add(Parameter);
         }
         FPropertyChangedEvent Event(ScalarProperty, EPropertyChangeType::ValueSet);
         Collection->PostEditChangeProperty(Event);
     }
 
-    if (bAddFoliageVectors)
+    if (bAddVectors)
     {
         FProperty* VectorProperty = FindFProperty<FProperty>(UMaterialParameterCollection::StaticClass(),
             GET_MEMBER_NAME_CHECKED(UMaterialParameterCollection, VectorParameters));
         Collection->PreEditChange(VectorProperty);
-        for (const FName& VecName : FoliageVectorNames)
+        for (const auto& Entry : RequiredVectors)
         {
-            if (Collection->GetParameterId(VecName).IsValid()) continue;
+            if (Collection->GetParameterId(Entry.Key).IsValid()) continue;
             FCollectionVectorParameter VecParam;
-            VecParam.ParameterName = VecName;
+            VecParam.ParameterName = Entry.Key;
+            VecParam.DefaultValue = Entry.Value;
             VecParam.Id = FGuid::NewGuid();
-            VecParam.DefaultValue = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
             Collection->VectorParameters.Add(VecParam);
         }
         FPropertyChangedEvent Event(VectorProperty, EPropertyChangeType::ValueSet);

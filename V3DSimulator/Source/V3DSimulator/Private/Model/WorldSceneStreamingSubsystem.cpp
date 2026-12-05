@@ -35,8 +35,8 @@
 namespace
 {
     constexpr float StreamPollIntervalSeconds = 0.10f;
-    constexpr double PlayerActorWaitTimeoutSeconds = 30.0;
-    constexpr double PlayerLoadTimeoutSeconds = 120.0;
+    constexpr double PlayerActorWaitTimeoutSeconds = 15.0;
+    constexpr double PlayerLoadTimeoutSeconds = 30.0;
 
     bool EnsureStreamGameThread(const TCHAR* Context)
     {
@@ -441,6 +441,27 @@ bool UWorldSceneStreamingSubsystem::IsInitialWorldReady()
         ActivatePlayerIfWorldReady();
     }
     return bReady;
+}
+
+FString UWorldSceneStreamingSubsystem::DescribeStartupWait() const
+{
+    check(IsInGameThread());
+    int32 PendingScenes = 0;
+    FString FirstPending;
+    for (const auto& Pair : ActiveSceneActors)
+    {
+        if (IsValid(Pair.Value) && !Pair.Value->GetIsLoaded())
+        {
+            ++PendingScenes;
+            if (FirstPending.IsEmpty())
+                FirstPending = FString::Printf(TEXT("%s (%.1f%%; %s)"), *Pair.Key,
+                    Pair.Value->GetLoadingStatus() * 100.0f, *Pair.Value->DescribeStreamingState());
+        }
+    }
+    return FString::Printf(TEXT("Scenes pass=%d pending=%d/%d first=%s playerComplete=%d playerWaiting=%d failed=%d"),
+        bInitialScenePassComplete, PendingScenes, ActiveSceneActors.Num(),
+        FirstPending.IsEmpty() ? TEXT("<none>") : *FirstPending,
+        bInitialPlayerLoadComplete, bWaitingForPlayerLoad, bStartupFailed);
 }
 
 float UWorldSceneStreamingSubsystem::GetLoadingStatus() const

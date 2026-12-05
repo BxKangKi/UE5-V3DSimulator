@@ -12,7 +12,7 @@
 
 USoundWaveProcedural* V3DSoundPlayback::CreatePcm(UObject* Outer, FV3DPcmPtr Data, bool bLoop)
 {
-    if (!Data || !Data->IsValid() || Data->Bytes.Num() % (Data->NumChannels * 2) != 0) return nullptr;
+    if (!Data || !Data->IsValid()) return nullptr;
     auto* Wave = NewObject<USoundWaveProcedural>(Outer, NAME_None, RF_Transient);
     Wave->NumChannels = Data->NumChannels; Wave->SetSampleRate(Data->SampleRate);
     Wave->SetNumFrames(Data->NumFrames); Wave->SampleByteSize = 2;

@@ -219,6 +219,9 @@ public:
     UFUNCTION(BlueprintCallable, Category="Input|Mouse")
     void ApplyLoadingInputMode(UUserWidget* WidgetToFocus);
 
+    /** Returns true if any modal or overlay UI currently requires a visible mouse cursor. */
+    bool HasActiveModalOrOverlayUI(UUserWidget** OutFocusWidget = nullptr) const;
+
     /** Applies all Enhanced Input Mapping Context assets assigned in this controller or its Blueprint subclass. */
     UFUNCTION(BlueprintCallable, Category="Input|Enhanced Input")
     void ApplyConfiguredInputMappingContexts();
@@ -455,6 +458,7 @@ private:
     int32 CountConfiguredInputMappingContexts() const;
 
     void UpdateFromGameUpdate(float DeltaSeconds);
+    void ApplyVisibleCursorUIState(UUserWidget* WidgetToFocus, bool bUseUIOnly, bool bStopVelocity);
     void StopGameplayMotionForUI(bool bStopVelocity = false);
 
     /** Applies ignore-move/look exactly once so repeated loading/UI callbacks cannot stack controller locks. */
@@ -486,6 +490,7 @@ private:
 
     /** Previous subsystem loading state used to recover keyboard/look input after async world loading. */
     bool bPrevWorldLoading = false;
+    bool bPrevTouchInterfaceEnabled = false;
     bool bIsDebug = false;
     bool bUIInputMode = false;
     /** Blocks duplicate pause/back/Blueprint callbacks while a menu-world OpenLevel is pending. */

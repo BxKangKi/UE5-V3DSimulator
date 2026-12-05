@@ -51,20 +51,32 @@ namespace WorldSurfaceTerrainPrivate
             return false;
         }
         const FStaticMeshLODResources& LOD0 = RenderData->LODResources[0];
-        const FIndexArrayView Indices = LOD0.IndexBuffer.GetArrayView();
-        const int32 BaseIdx = Hit.FaceIndex * 3;
-        if (BaseIdx < 0 || BaseIdx + 2 >= Indices.Num())
+        const FPositionVertexBuffer& PosBuf = LOD0.VertexBuffers.PositionVertexBuffer;
+        const FColorVertexBuffer& ColorBuf = LOD0.VertexBuffers.ColorVertexBuffer;
+        // Counts can survive after render initialization discards the CPU allocation. Require
+        // retained CPU storage before constructing an index view or reading a vertex. Keeping
+        // every visual mesh's CPU copy would defeat streaming memory savings; unavailable data
+        // simply falls back to the hit material's ordinary footstep surface instead.
+        if (!LOD0.IndexBuffer.GetAllowCPUAccess()
+            || !PosBuf.GetAllowCPUAccess() || !ColorBuf.GetAllowCPUAccess()
+            || !PosBuf.GetVertexData() || !ColorBuf.GetVertexData())
         {
             return false;
         }
+        const FIndexArrayView Indices = LOD0.IndexBuffer.GetArrayView();
+        // Check in triangle units before multiplying: even a malformed MAX_int32 FaceIndex
+        // must not cause signed overflow or an out-of-range read in shipping builds.
+        if (Hit.FaceIndex >= Indices.Num() / 3)
+        {
+            return false;
+        }
+        const int32 BaseIdx = Hit.FaceIndex * 3;
 
         const uint32 I0 = Indices[BaseIdx];
         const uint32 I1 = Indices[BaseIdx + 1];
         const uint32 I2 = Indices[BaseIdx + 2];
         const uint32 MaxIdx = FMath::Max3(I0, I1, I2);
 
-        const FPositionVertexBuffer& PosBuf = LOD0.VertexBuffers.PositionVertexBuffer;
-        const FColorVertexBuffer& ColorBuf = LOD0.VertexBuffers.ColorVertexBuffer;
         if (PosBuf.GetNumVertices() <= MaxIdx || ColorBuf.GetNumVertices() <= MaxIdx)
         {
             return false;
@@ -477,8 +489,11 @@ const TArray<FString>* UWorldSurfaceSubsystem::FindTerrainLayersForHit(
         }
     }
 
-    // Walk owner / attach-parent hierarchy to find AStaticActor -> BakedAsset
-    for (AActor* Actor = Hit.GetActor(); IsValid(Actor); )
+    // Attachment links are a tree, but gameplay ownership links need not be. Bound mixed
+    // traversal so a malformed multi-actor ownership cycle cannot hang the game thread.
+    constexpr int32 MaxSurfaceOwnerDepth = 64;
+    int32 OwnerDepth = 0;
+    for (AActor* Actor = Hit.GetActor(); IsValid(Actor) && OwnerDepth++ < MaxSurfaceOwnerDepth; )
     {
         if (const AStaticActor* StaticOwner = Cast<AStaticActor>(Actor))
         {
@@ -663,7 +678,9 @@ bool UWorldSurfaceSubsystem::TryPlayTerrainFootstep(
 bool UWorldSurfaceSubsystem::PlayFootstep(const FHitResult& Hit, UObject* Emitter)
 {
     check(IsInGameThread());
-    if (!Hit.bBlockingHit || GetWorld()->GetNetMode() == NM_DedicatedServer) return false;
+    UWorld* World = GetWorld();
+    if (!Hit.bBlockingHit || !IsValid(World) || World->bIsTearingDown
+        || World->GetNetMode() == NM_DedicatedServer) return false;
 
     UPrimitiveComponent* Component = Hit.GetComponent();
     UMeshComponent* MeshComp = Cast<UMeshComponent>(Component);

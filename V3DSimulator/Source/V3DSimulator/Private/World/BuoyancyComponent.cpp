@@ -322,7 +322,10 @@ static void ApplySkeletalBoneWaterVelocityLimits(
 
     if (bChanged)
     {
-        SkeletalMesh->SetPhysicsLinearVelocity(LinearVelocity, false, BoneName);
+        const FVector SafeVel = LinearVelocity.ContainsNaN()
+            ? FVector::ZeroVector
+            : LinearVelocity.GetClampedToMaxSize(12000.0);
+        SkeletalMesh->SetPhysicsLinearVelocity(SafeVel, false, BoneName);
     }
 }
 
@@ -372,7 +375,10 @@ static void ApplySkeletalBoneWaterAngularVelocityLimits(
 
     if (bChanged)
     {
-        SkeletalMesh->SetPhysicsAngularVelocityInRadians(AngularVelocity, false, BoneName);
+        const FVector SafeAngVel = AngularVelocity.ContainsNaN()
+            ? FVector::ZeroVector
+            : AngularVelocity.GetClampedToMaxSize(30.0);
+        SkeletalMesh->SetPhysicsAngularVelocityInRadians(SafeAngVel, false, BoneName);
     }
 }
 
@@ -429,7 +435,10 @@ static void ClampPrimitiveVelocities(
 
     if (bChangedLinearVelocity)
     {
-        Primitive->SetPhysicsLinearVelocity(LinearVelocity);
+        const FVector SafeVel = LinearVelocity.ContainsNaN()
+            ? FVector::ZeroVector
+            : LinearVelocity.GetClampedToMaxSize(12000.0);
+        Primitive->SetPhysicsLinearVelocity(SafeVel);
     }
 
     FVector AngularVelocity = Primitive->GetPhysicsAngularVelocityInRadians();
@@ -454,7 +463,10 @@ static void ClampPrimitiveVelocities(
 
     if (bChangedAngularVelocity)
     {
-        Primitive->SetPhysicsAngularVelocityInRadians(AngularVelocity, false, NAME_None);
+        const FVector SafeAngVel = AngularVelocity.ContainsNaN()
+            ? FVector::ZeroVector
+            : AngularVelocity.GetClampedToMaxSize(30.0);
+        Primitive->SetPhysicsAngularVelocityInRadians(SafeAngVel, false, NAME_None);
     }
 }
 
@@ -901,8 +913,9 @@ bool UBuoyancyComponent::ApplySkeletalMeshBuoyancy(USkeletalMeshComponent* Skele
                     continue;
                 }
 
-                const FVector Impulse = ClampImpulseByVelocityChange(Result.Force * StepDeltaTime, MassPerPrimarySample, Result.PhysicsSettings.MaxImpulseVelocityChangePerStep);
-                if (!Impulse.IsNearlyZero())
+                const FVector Impulse = ClampImpulseByVelocityChange(Result.Force * StepDeltaTime, MassPerPrimarySample, Result.PhysicsSettings.MaxImpulseVelocityChangePerStep)
+                    .GetClampedToMaxSize(5.0e7);
+                if (!Impulse.ContainsNaN() && !Impulse.IsNearlyZero())
                 {
                     // Apply on the body center of mass. AddImpulseAtLocation can introduce unwanted water torque.
                     SkeletalMesh->AddImpulse(Impulse, Result.BoneName, false);
@@ -922,8 +935,9 @@ bool UBuoyancyComponent::ApplySkeletalMeshBuoyancy(USkeletalMeshComponent* Skele
 
                 const FVector AngularVelocity = SkeletalMesh->GetPhysicsAngularVelocityInRadians(Item.BoneName);
                 const float AngularDampingScale = FMath::Max(0.0f, Item.PhysicsSettings.AngularWaterDamping) * MassPerPrimarySample;
-                const FVector AngularImpulse = (-AngularVelocity * AngularDampingScale * StepDeltaTime).GetClampedToMaxSize(MassPerPrimarySample * FMath::Max(1.0f, Item.PhysicsSettings.MaxImpulseVelocityChangePerStep));
-                if (!AngularImpulse.IsNearlyZero())
+                const FVector AngularImpulse = (-AngularVelocity * AngularDampingScale * StepDeltaTime)
+                    .GetClampedToMaxSize(FMath::Min(5.0e7f, MassPerPrimarySample * FMath::Max(1.0f, Item.PhysicsSettings.MaxImpulseVelocityChangePerStep)));
+                if (!AngularImpulse.ContainsNaN() && !AngularImpulse.IsNearlyZero())
                 {
                     SkeletalMesh->AddAngularImpulseInRadians(AngularImpulse, Item.BoneName, false);
                 }
@@ -977,8 +991,8 @@ bool UBuoyancyComponent::ApplySkeletalMeshBuoyancy(USkeletalMeshComponent* Skele
                 const FVector LinearImpulse = ClampImpulseByVelocityChange(
                     (BuoyancyForce + DragForce + LinearDampingForce) * StepDeltaTime,
                     MassPerExcludedSample,
-                    PhysicsSettings.MaxImpulseVelocityChangePerStep);
-                if (!LinearImpulse.IsNearlyZero())
+                    PhysicsSettings.MaxImpulseVelocityChangePerStep).GetClampedToMaxSize(5.0e7);
+                if (!LinearImpulse.ContainsNaN() && !LinearImpulse.IsNearlyZero())
                 {
                     SkeletalMesh->AddImpulse(LinearImpulse, Item.BoneName, false);
                     bAppliedAnyImpulse = true;
@@ -986,8 +1000,8 @@ bool UBuoyancyComponent::ApplySkeletalMeshBuoyancy(USkeletalMeshComponent* Skele
 
                 const FVector AngularVelocity = SkeletalMesh->GetPhysicsAngularVelocityInRadians(Item.BoneName);
                 const FVector AngularImpulse = (-AngularVelocity * FMath::Max(0.0f, PhysicsSettings.AngularWaterDamping) * MassPerExcludedSample * SubmergedAlpha * StepDeltaTime)
-                    .GetClampedToMaxSize(MassPerExcludedSample * FMath::Max(1.0f, PhysicsSettings.MaxImpulseVelocityChangePerStep));
-                if (!AngularImpulse.IsNearlyZero())
+                    .GetClampedToMaxSize(FMath::Min(5.0e7f, MassPerExcludedSample * FMath::Max(1.0f, PhysicsSettings.MaxImpulseVelocityChangePerStep)));
+                if (!AngularImpulse.ContainsNaN() && !AngularImpulse.IsNearlyZero())
                 {
                     SkeletalMesh->AddAngularImpulseInRadians(AngularImpulse, Item.BoneName, false);
                 }
@@ -1121,8 +1135,9 @@ void UBuoyancyComponent::UpdateBuoyancyFromGameUpdate(float DeltaTime)
         LocalSamplePoints.Num());
     const float DragLimitPerSample = FMath::Max(1.0f, PhysicsSettings.MaxDragForcePerPoint);
 
-    TArray<FVector> WorldPoints;
-    TArray<FVector> PointVelocities;
+    // Inline allocators avoid per-tick heap allocations for typical buoyant objects.
+    TArray<FVector, TInlineAllocator<32>> WorldPoints;
+    TArray<FVector, TInlineAllocator<32>> PointVelocities;
     WorldPoints.SetNum(LocalSamplePoints.Num());
     PointVelocities.SetNum(LocalSamplePoints.Num());
     for (int32 Index = 0; Index < LocalSamplePoints.Num(); ++Index)
@@ -1132,7 +1147,7 @@ void UBuoyancyComponent::UpdateBuoyancyFromGameUpdate(float DeltaTime)
         PointVelocities[Index] = Primitive->GetPhysicsLinearVelocityAtPoint(WorldPoint);
     }
 
-    TArray<FBuoyancySampleResult> Results;
+    TArray<FBuoyancySampleResult, TInlineAllocator<32>> Results;
     Results.SetNum(LocalSamplePoints.Num());
 
     const auto CalculatePrimitiveSample = [CurrentWaterLevel, UpVector, SafeSubmersionDepth, ForceLimitPerSample, DragLimitPerSample, MassPerSample, PhysicsSettings, &WorldPoints, &PointVelocities, &BuoyancyExclusionBoxes, &Results](int32 Index)
@@ -1199,8 +1214,9 @@ void UBuoyancyComponent::UpdateBuoyancyFromGameUpdate(float DeltaTime)
         {
             if (Result.bActive && Primitive->IsSimulatingPhysics())
             {
-                const FVector Impulse = ClampImpulseByVelocityChange(Result.Force * StepDeltaTime, MassPerSample, PhysicsSettings.MaxImpulseVelocityChangePerStep);
-                if (!Impulse.IsNearlyZero())
+                const FVector Impulse = ClampImpulseByVelocityChange(Result.Force * StepDeltaTime, MassPerSample, PhysicsSettings.MaxImpulseVelocityChangePerStep)
+                    .GetClampedToMaxSize(5.0e7);
+                if (!Impulse.ContainsNaN() && !Result.WorldLocation.ContainsNaN() && !Impulse.IsNearlyZero())
                 {
                     Primitive->AddImpulseAtLocation(Impulse, Result.WorldLocation);
                 }
@@ -1214,8 +1230,9 @@ void UBuoyancyComponent::UpdateBuoyancyFromGameUpdate(float DeltaTime)
         for (int32 SubstepIndex = 0; SubstepIndex < SubstepCount; ++SubstepIndex)
         {
             const FVector AngularVelocity = Primitive->GetPhysicsAngularVelocityInRadians();
-            const FVector AngularImpulse = (-AngularVelocity * AngularDampingScale * StepDeltaTime).GetClampedToMaxSize(TotalMass * PhysicsSettings.MaxImpulseVelocityChangePerStep);
-            if (!AngularImpulse.IsNearlyZero())
+            const FVector AngularImpulse = (-AngularVelocity * AngularDampingScale * StepDeltaTime)
+                .GetClampedToMaxSize(FMath::Min(5.0e7f, TotalMass * FMath::Max(1.0f, PhysicsSettings.MaxImpulseVelocityChangePerStep)));
+            if (!AngularImpulse.ContainsNaN() && !AngularImpulse.IsNearlyZero())
             {
                 Primitive->AddAngularImpulseInRadians(AngularImpulse, NAME_None, false);
             }

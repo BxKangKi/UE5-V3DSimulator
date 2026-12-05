@@ -79,6 +79,7 @@ namespace
 
 AWaterActor::AWaterActor()
 {
+    Tags.AddUnique(TEXT("WeatherIgnoreRoof"));
     RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
     Decal = CreateDefaultSubobject<UDecalComponent>(TEXT("StaticMesh"));
     Decal->SetupAttachment(RootComponent);

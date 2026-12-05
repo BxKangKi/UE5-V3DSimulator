@@ -195,7 +195,9 @@ private:
     UPROPERTY(Transient)
     TMap<FName, TObjectPtr<UAnimSequence>> RuntimeModelAnimations;
     void SetWaterState(bool bValue, float Level, bool bForceRagdollWaterState = false);
+public:
     bool FindDirectWaterLevel(float& OutLevel) const;
+private:
     void RefreshWaterStateFromQuery();
     void ClearDryWaterState(float Level, bool bUpdateMovementMode);
     void SyncRagdollWaterStateFromPhysics();

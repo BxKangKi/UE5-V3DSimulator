@@ -576,10 +576,18 @@ bool UTouchControlsWidget::HandlePointerUp(const int32 PointerId)
         StickPointerId = INDEX_NONE;
         StickAxis = FVector2D::ZeroVector;
         UpdateStickKnobVisual();
-        if (IsValid(PC) && bHasSentNonZeroStick)
+        if (IsValid(PC))
         {
-            PC->Input_Move(FVector2D::ZeroVector);
+            if (bTouchSprintActive)
+            {
+                PC->Input_SprintCompleted();
+            }
+            if (bHasSentNonZeroStick)
+            {
+                PC->Input_Move(FVector2D::ZeroVector);
+            }
         }
+        bTouchSprintActive = false;
         bHasSentNonZeroStick = false;
         bHandled = true;
     }
@@ -606,19 +614,8 @@ bool UTouchControlsWidget::HandlePointerUp(const int32 PointerId)
 
         if (bWasShortTap && IsValid(PC))
         {
-            if (bStartedAiming)
-            {
-                // Short tap while aiming: place the aimed item, then release right-click aim.
-                PC->Input_PrimaryPressed();
-                if (UGameManagerSubSystem* Manager = UGameManagerSubSystem::FindGameManager(PC))
-                {
-                    Manager->SetPlacementAimActive(false);
-                }
-            }
-            else
-            {
-                PC->Input_PrimaryPressed();
-            }
+            // Keep Touch Aim toggled ON after placing/firing until the user toggles it OFF.
+            PC->Input_PrimaryPressed();
         }
         RefreshButtonVisuals();
         bHandled = true;
@@ -759,8 +756,13 @@ void UTouchControlsWidget::ResetTransientTouchInputs(const bool bResetCrouchTogg
         UpdateStickKnobVisual();
         if (IsValid(PC))
         {
+            if (bTouchSprintActive)
+            {
+                PC->Input_SprintCompleted();
+            }
             PC->Input_Move(FVector2D::ZeroVector);
         }
+        bTouchSprintActive = false;
         bHasSentNonZeroStick = false;
     }
 
@@ -806,6 +808,24 @@ void UTouchControlsWidget::NativeTick(const FGeometry& MyGeometry, float InDelta
         {
             PC->Input_Move(StickAxis);
             bHasSentNonZeroStick = true;
+
+            // Automatically sprint when the virtual analog stick is pushed near maximum forward deflection.
+            const float StickMag = StickAxis.Size();
+            const bool bShouldSprint = bTouchSprintActive
+                ? (StickMag >= 0.78f && StickAxis.Y > 0.25f)
+                : (StickMag >= 0.90f && StickAxis.Y > 0.35f);
+            if (bShouldSprint != bTouchSprintActive)
+            {
+                bTouchSprintActive = bShouldSprint;
+                if (bTouchSprintActive)
+                {
+                    PC->Input_SprintStarted();
+                }
+                else
+                {
+                    PC->Input_SprintCompleted();
+                }
+            }
         }
 
         // Hold LMB (>= 0.35s) toggles Aim ON/OFF without needing a separate Aim button.

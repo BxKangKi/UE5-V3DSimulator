@@ -106,5 +106,190 @@ float2 StarUV(float3 ViewDir, float3 MoonDir)
 
     return uv * 0.5f + 0.5f;
 }
+// ============================================================================
+// Skybox Clouds (ported from Unity URP Advanced Procedural Skybox to UE5 Z-up)
+// ============================================================================
+float2 V3DSkyboxSphereIntersect(float SphereRadius, float CosChi, float RadialDistance)
+{
+    const float RcpDist = rcp(max(RadialDistance, 1.0f));
+    const float Ratio = SphereRadius * RcpDist;
+    const float D = Ratio * Ratio - saturate(1.0f - CosChi * CosChi);
+    if (D < 0.0f) return float2(D, D);
+    const float SqrtD = sqrt(D);
+    return RadialDistance * float2(-CosChi - SqrtD, -CosChi + SqrtD);
+}
+
+float3 V3DSkyboxRotateAroundZ(float3 V, float Degrees)
+{
+    const float Alpha = Degrees * (3.14159265f / 180.0f);
+    float SinA, CosA;
+    sincos(Alpha, SinA, CosA);
+    return float3(CosA * V.x - SinA * V.y, SinA * V.x + CosA * V.y, V.z);
+}
+
+float2 V3DSkyboxCloudLatLongUV(float3 Dir, float RotationDeg)
+{
+    const float3 R = V3DSkyboxRotateAroundZ(Dir, RotationDeg);
+    const float2 InvAtan = float2(0.15915494f, 0.31830989f);
+    const float Azimuth = atan2(R.y, R.x);
+    const float Elevation = asin(clamp(R.z, -1.0f, 1.0f));
+    float2 UV = float2(Azimuth, Elevation) * InvAtan + 0.5f;
+    // Map upper hemisphere [0.5, 1.0] to full texture V [0.0, 1.0], then flip V for UE5/Metal/DX
+    // (V=0 is top/zenith of Clouds.png, V=1 is bottom/horizon — fixes zenith pole pinching!).
+    UV.y = 1.0f - saturate(UV.y * 2.0f - 1.0f);
+    return UV;
+}
+
+float V3DSkyboxPhaseHG(float G, float CosTheta)
+{
+    const float G2 = G * G;
+    const float Nom = 1.0f - G2;
+    const float Denom = 4.0f * 3.14159265f * pow(max(1.0f + G2 - 2.0f * G * CosTheta, 1.0e-4f), 1.5f);
+    return Nom / Denom;
+}
+
+/**
+ * Evaluates dual-phase scrolling skybox clouds directly in the skybox material.
+ * Connect your imported Clouds.png to CloudMap/CloudSampler and pass SkyboxCloudEnabled
+ * (0 or 1, controlled by the quality-independent "Cloud" toggle in Settings).
+ */
+float3 V3DSkyboxClouds(
+    Texture2D CloudMap,
+    SamplerState CloudSampler,
+    float3 ViewDir,
+    float3 LightDir,
+    float3 LightColor,
+    float3 SkyColor,
+    float Time,
+    float RotationDeg,
+    float WindDirDeg,
+    float Speed,
+    float Altitude,
+    float4 Strength,
+    float Density,
+    float Enabled,
+    out float CloudOpacity)
+{
+    CloudOpacity = 0.0f;
+    if (!isfinite(Enabled) || Enabled <= 0.001f) return (float3)0;
+    const float VLenSq = dot(ViewDir, ViewDir);
+    if (!isfinite(VLenSq) || VLenSq <= 1.0e-8f) return (float3)0;
+    const float3 Ray = ViewDir * rsqrt(VLenSq);
+    if (Ray.z <= 0.002f) return (float3)0;
+
+    const float EarthRadius = 6378100.0f;
+    const float SafeAlt = clamp(isfinite(Altitude) ? Altitude : 2000.0f, 200.0f, 20000.0f);
+    const float HitDist = -V3DSkyboxSphereIntersect(SafeAlt + EarthRadius, -Ray.z, EarthRadius).x;
+    const float3 PanoPos = Ray * max(HitDist, 1.0f);
+
+    const float ScrollDist = max(2.0f * SafeAlt, 1.0f);
+    const float SafeSpeed = isfinite(Speed) ? Speed : 0.25f;
+    const float SafeTime = isfinite(Time) ? Time : 0.0f;
+    const float2 PanoAlpha = frac((SafeSpeed * SafeTime * 10.0f) / ScrollDist + float2(0.0f, 0.5f)) - 0.5f;
+
+    const float WindRad = (isfinite(WindDirDeg) ? WindDirDeg : 0.0f) * (3.14159265f / 180.0f);
+    const float3 Delta = float3(cos(WindRad), sin(WindRad), 0.0f);
+
+    const float3 DirA = normalize(PanoPos + PanoAlpha.x * Delta * ScrollDist);
+    const float3 DirB = normalize(PanoPos + PanoAlpha.y * Delta * ScrollDist);
+    const float2 UVA = V3DSkyboxCloudLatLongUV(DirA, RotationDeg);
+    const float2 UVB = V3DSkyboxCloudLatLongUV(DirB, RotationDeg);
+
+    const float4 SampleA = CloudMap.SampleLevel(CloudSampler, UVA, 0);
+    const float4 SampleB = CloudMap.SampleLevel(CloudSampler, UVB, 0);
+
+    const float SafeDensity = clamp(isfinite(Density) ? Density : 1.0f, 0.05f, 8.0f);
+    // Clear sky uses Density ~= 1.0; rain/snow ramps Density up to ~3.0 for full overcast cover.
+    const float OvercastFactor = smoothstep(1.35f, 2.65f, SafeDensity);
+
+    const float Blend = abs(2.0f * PanoAlpha.x);
+    const float CloudA = dot(SampleA, Strength);
+    const float CloudB = dot(SampleB, Strength);
+    const float RawCloudVal = saturate(lerp(CloudA, CloudB, Blend));
+    // Fill all clear-sky gaps during rain/snow while preserving rolling cloud billow shading.
+    const float CloudVal = lerp(RawCloudVal, lerp(0.55f, 1.0f, RawCloudVal), OvercastFactor);
+
+    const float LLenSq = dot(LightDir, LightDir);
+    const float3 SafeLight = (isfinite(LLenSq) && LLenSq > 1.0e-8f) ? (LightDir * rsqrt(LLenSq)) : float3(0.0f, 0.0f, 1.0f);
+    const float3 RotLight = V3DSkyboxRotateAroundZ(SafeLight, RotationDeg);
+
+    const float HGPhase = V3DSkyboxPhaseHG(0.8f, dot(SafeLight, Ray));
+    const float3 ColorVec = float3(CloudVal, CloudVal, CloudVal);
+    const float3 ShadeVec = (0.25f * ColorVec * ColorVec);
+    const float3 Weights = float3(
+        RotLight.x > 0.0f ? ColorVec.x : ShadeVec.x,
+        RotLight.y > 0.0f ? ColorVec.y : ShadeVec.y,
+        RotLight.z > 0.0f ? ColorVec.z : ShadeVec.z);
+    const float Transmission = saturate(dot(RotLight * RotLight, Weights));
+
+    // On a bIsSky dome using SkyAtmosphereAerialPerspective, SkyColor near zenith can be
+    // near zero even in full daylight because the SkyAtmosphere pass adds the blue sky
+    // separately. Use sun elevation (SafeLight.z) alongside SkyColor so daytime clouds are
+    // visibly lit while night clouds remain dark silhouettes.
+    const float3 SafeSky = all(isfinite(SkyColor)) ? max(SkyColor, (float3)0) : (float3)0;
+    const float RawSkyLuma = dot(SafeSky, float3(0.2126f, 0.7152f, 0.0722f));
+    const float SunDay = smoothstep(-0.08f, 0.22f, SafeLight.z);
+    const float Twilight = smoothstep(-0.12f, 0.04f, SafeLight.z) * (1.0f - smoothstep(0.04f, 0.28f, SafeLight.z));
+    const float3 FallbackSky = lerp(float3(0.008f, 0.012f, 0.022f), float3(0.36f, 0.52f, 0.78f), SunDay)
+                             + float3(0.35f, 0.16f, 0.06f) * Twilight;
+    const float3 EffectiveSky = max(SafeSky, FallbackSky);
+    const float SkyLuma = max(RawSkyLuma, dot(FallbackSky, float3(0.2126f, 0.7152f, 0.0722f)));
+    const float3 SkyChroma = (SkyLuma > 1.0e-5f) ? (EffectiveSky / SkyLuma) : float3(1.0f, 1.0f, 1.0f);
+    const float3 SafeLightColor = all(isfinite(LightColor)) ? max(LightColor, (float3)0) : float3(1.0f, 1.0f, 1.0f);
+    const float3 SunTint = lerp(SafeLightColor, float3(1.0f, 0.58f, 0.30f), Twilight * 0.75f);
+    const float3 LitTint = lerp(SunTint, SkyChroma, lerp(0.30f, 0.72f, OvercastFactor));
+
+    const float DirectAtten = exp(-1.0f * (1.0f - Transmission) * min(SafeDensity, 2.5f));
+    const float RimAtten = min(0.85f, pow(max(Transmission, 0.0f), 6.0f) * HGPhase * 2.5f);
+
+    // At night (low SunDay and low SkyLuma), clouds stay dark opaque silhouettes.
+    const float DayBoost = max(smoothstep(0.03f, 0.35f, SkyLuma), SunDay);
+    const float AmbientLow = lerp(0.14f, 0.45f, DayBoost);
+    const float AmbientHigh = lerp(0.34f, 0.85f, DayBoost);
+    const float DirectScale = lerp(0.10f, 1.85f, DayBoost) * (1.0f - 0.60f * OvercastFactor);
+    const float RimScale = lerp(0.06f, 0.90f, DayBoost) * (1.0f - 0.82f * OvercastFactor);
+
+    const float3 AmbientCloud = EffectiveSky * lerp(AmbientLow, AmbientHigh, Transmission) * lerp(1.0f, 0.82f, OvercastFactor);
+    const float3 DirectCloud = LitTint * SkyLuma * (DirectAtten * DirectScale + RimAtten * RimScale);
+
+    // Solid opaque cloud cores (never semi-transparent at night); 100% opaque cover during rain/snow.
+    const float ClearOpacity = smoothstep(0.06f, 0.56f, RawCloudVal);
+    const float OvercastOpacity = 1.0f;
+    const float HorizonFade = smoothstep(0.001f, lerp(0.14f, 0.02f, OvercastFactor), Ray.z);
+    CloudOpacity = saturate(lerp(ClearOpacity, OvercastOpacity, OvercastFactor) * HorizonFade * saturate(Enabled));
+    return AmbientCloud + DirectCloud;
+}
+
+// Overload for UE5 Material VectorParameter default RGB (float3) output pin.
+float3 V3DSkyboxClouds(
+    Texture2D CloudMap,
+    SamplerState CloudSampler,
+    float3 ViewDir,
+    float3 LightDir,
+    float3 LightColor,
+    float3 SkyColor,
+    float Time,
+    float RotationDeg,
+    float WindDirDeg,
+    float Speed,
+    float Altitude,
+    float3 Strength,
+    float Density,
+    float Enabled,
+    out float CloudOpacity)
+{
+    return V3DSkyboxClouds(
+        CloudMap, CloudSampler,
+        ViewDir, LightDir, LightColor, SkyColor,
+        Time, RotationDeg, WindDirDeg, Speed, Altitude,
+        float4(Strength, 0.20f), Density, Enabled,
+        CloudOpacity);
+}
+
+float3 V3DComposeSkyboxClouds(float3 SkyBackground, float3 CloudColor, float CloudOpacity)
+{
+    const float Alpha = isfinite(CloudOpacity) ? saturate(CloudOpacity) : 0.0f;
+    return lerp(SkyBackground, CloudColor, Alpha);
+}
 
 #endif

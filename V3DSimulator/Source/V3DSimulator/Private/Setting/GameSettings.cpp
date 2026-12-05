@@ -62,6 +62,7 @@ TSharedRef<FJsonObject> UGameSettings::Serialization()
     Json->SetNumberField(TEXT("ReflectionMethod"), ReflectionMethod);
     Json->SetBoolField(TEXT("bRayTracing"), bRayTracing);
     Json->SetBoolField(TEXT("bHeightFog"), bHeightFog);
+    Json->SetBoolField(TEXT("bSkyboxCloud"), bSkyboxCloud);
     Json->SetBoolField(TEXT("bCloud"), bCloud);
     Json->SetBoolField(TEXT("bEditorDarkMode"), bEditorDarkMode);
     Json->SetBoolField(TEXT("bVSyncEnabled"), bVSyncEnabled);
@@ -126,7 +127,8 @@ bool UGameSettings::Deserialization(TSharedPtr<FJsonObject> Json)
         Json->TryGetNumberField(TEXT("ReflectionMethod"), ReflectionMethod);
         Json->TryGetBoolField(TEXT("bRayTracing"), bRayTracing);
         Json->TryGetBoolField(TEXT("bHeightFog"), bHeightFog);
-        Json->TryGetBoolField(TEXT("bCloud"), bCloud);
+        Json->TryGetBoolField(TEXT("bSkyboxCloud"), bSkyboxCloud);
+    Json->TryGetBoolField(TEXT("bCloud"), bCloud);
         Json->TryGetBoolField(TEXT("bEditorDarkMode"), bEditorDarkMode);
         Json->TryGetBoolField(TEXT("bVSyncEnabled"), bVSyncEnabled);
         Json->TryGetBoolField(TEXT("bEnableShadows"), bEnableShadows);

@@ -2,6 +2,18 @@
 #ifndef SHADERLIBRARY_POSTPROCESS_HLSL
 #define SHADERLIBRARY_POSTPROCESS_HLSL
 
+// Explicit scene input keeps the compiler dependency visible on every RHI.
+float3 RS_WeatherPostProcessScene(float3 Scene, float WeatherMode, float Precipitation)
+{
+    float Coverage = saturate(Precipitation);
+    [branch] if (Coverage <= 0.001f) return Scene;
+    // Preserve HDR exposure and highlights while tinting the existing scene.
+    float Luma = dot(max(Scene, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+    float3 Wet = Scene * float3(0.86f, 0.90f, 0.96f);
+    float3 Snow = lerp(Scene, Luma * float3(0.94f, 0.97f, 1.0f), 0.35f);
+    return lerp(Scene, lerp(Wet, Snow, saturate(WeatherMode)), Coverage);
+}
+
 // Entry point used by PP_Weather. Cel shading is not part of this pass.
 float3 RS_WeatherPostProcess(float2 UV, float WeatherMode, float Precipitation, float Time)
 {
@@ -11,12 +23,6 @@ float3 RS_WeatherPostProcess(float2 UV, float WeatherMode, float Precipitation, 
 #else
     float3 Scene = float3(0.0f, 0.0f, 0.0f);
 #endif
-    float Coverage = saturate(Precipitation);
-    [branch] if (Coverage <= 0.001f) return Scene;
-    // Preserve HDR exposure and highlights while tinting the existing scene.
-    float Luma = dot(max(Scene, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
-    float3 Wet = Scene * float3(0.86f, 0.90f, 0.96f);
-    float3 Snow = lerp(Scene, Luma * float3(0.94f, 0.97f, 1.0f), 0.35f);
-    return lerp(Scene, lerp(Wet, Snow, saturate(WeatherMode)), Coverage);
+    return RS_WeatherPostProcessScene(Scene, WeatherMode, Precipitation);
 }
 #endif

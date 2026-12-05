@@ -16,7 +16,15 @@ struct FV3DDecodedPcm16
     int32 NumChannels = 0;
     int32 NumFrames = 0;
     FString Error;
-    bool IsValid() const { return Error.IsEmpty() && !Bytes.IsEmpty() && SampleRate > 0 && NumChannels > 0 && NumFrames > 0; }
+    bool IsValid() const
+    {
+        // This structure is also filled by native callers, not only the WAV decoder. Validate
+        // its complete PCM16 layout at the shared playback boundary. Widen before multiplying
+        // so malformed counts cannot overflow a divisor or describe bytes past the allocation.
+        return Error.IsEmpty() && SampleRate >= 8000 && SampleRate <= 384000
+            && NumChannels >= 1 && NumChannels <= 8 && NumFrames > 0
+            && static_cast<int64>(NumFrames) * NumChannels * 2 == Bytes.Num();
+    }
 };
 using FV3DPcmPtr = TSharedPtr<const FV3DDecodedPcm16, ESPMode::ThreadSafe>;
 using FV3DPcmCompletion = TFunction<void(FV3DPcmPtr, const FString&)>;

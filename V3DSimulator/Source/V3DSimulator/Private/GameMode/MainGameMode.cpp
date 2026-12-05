@@ -12,6 +12,7 @@
 
 #include "Engine/World.h"
 #include "Engine/GameViewportClient.h"
+#include "Framework/Application/SlateApplication.h"
 #include "HAL/PlatformTime.h"
 #include "UObject/UObjectGlobals.h"
 #include "ShaderPipelineCache.h"
@@ -247,7 +248,7 @@ void AMainGameMode::BeginPlay()
     {
         FSimulatorFileServices::WriteStartupLog(FString::Printf(
             TEXT("MainGameMode map binding: ActiveMap=%s ActiveGM=%s RegistryMainWorld=%s (GameMode comes from World Settings)"),
-            GetWorld() ? *GetWorld()->GetOutermost()->GetName() : TEXT("<none>"),
+            (GetWorld() && GetWorld()->GetOutermost()) ? *GetWorld()->GetOutermost()->GetName() : TEXT("<none>"),
             *GetClass()->GetPathName(),
             *Registry->MainWorld.ToSoftObjectPath().ToString()));
 
@@ -259,7 +260,7 @@ void AMainGameMode::BeginPlay()
         {
             UE_LOG(LogTemp, Error,
                 TEXT("MainGameMode is running on a map that is not AssetRegistry.MainWorld. Active=%s RegistryMainWorld=%s"),
-                *GetWorld()->GetOutermost()->GetName(),
+                GetWorld()->GetOutermost() ? *GetWorld()->GetOutermost()->GetName() : TEXT("<none>"),
                 *Registry->MainWorld.ToSoftObjectPath().ToString());
         }
     }
@@ -1176,7 +1177,10 @@ void AMainGameMode::ApplyMenuInputMode(UUserWidget* FocusWidget) const
         return;
     }
 
-    PlayerController->bShowMouseCursor = true;
+    PlayerController->SetShowMouseCursor(true);
+    PlayerController->CurrentMouseCursor = EMouseCursor::Default;
+    PlayerController->bEnableClickEvents = true;
+    PlayerController->bEnableMouseOverEvents = true;
 
     FInputModeUIOnly InputMode;
     InputMode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
@@ -1187,6 +1191,18 @@ void AMainGameMode::ApplyMenuInputMode(UUserWidget* FocusWidget) const
         InputMode.SetWidgetToFocus(FocusWidget->TakeWidget());
     }
     PlayerController->SetInputMode(InputMode);
+
+    if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+    {
+        ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+        ViewportClient->SetMouseLockMode(EMouseLockMode::DoNotLock);
+        ViewportClient->SetHideCursorDuringCapture(false);
+    }
+    if (FSlateApplication::IsInitialized())
+    {
+        FSlateApplication::Get().ReleaseAllPointerCapture();
+        FSlateApplication::Get().QueryCursor();
+    }
 }
 
 void AMainGameMode::BuildLevelFolderNameMap()

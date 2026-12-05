@@ -64,11 +64,12 @@ namespace CharacterRagdollTuning
     constexpr float MeaningfulVelocityDeadZone = 2.0f;
     constexpr float PreRagdollVelocityGraceSeconds = 0.20f;
     constexpr float PreRagdollVelocityDropPreserveRatio = 0.75f;
-    constexpr float MaxInitialRagdollSpeed = 10000.0f;
+    // Unified global physics speed ceiling (12000 cm/s).
+    constexpr float MaxInitialRagdollSpeed = 12000.0f;
     constexpr float InitialRagdollVelocityScale = 1.0f;
-    constexpr float MaxInitialRagdollPlanarSpeed = 10000.0f;
-    constexpr float MaxInitialRagdollUpSpeed = 5000.0f;
-    constexpr float MaxInitialRagdollDownSpeed = 10000.0f;
+    constexpr float MaxInitialRagdollPlanarSpeed = 12000.0f;
+    constexpr float MaxInitialRagdollUpSpeed = 8000.0f;
+    constexpr float MaxInitialRagdollDownSpeed = 12000.0f;
     constexpr float RagdollCameraStabilizeDuration = 0.0f;
     constexpr float RagdollCameraAnchorDeadZone = 0.25f;
     constexpr float RagdollSpringArmLagSpeed = 3.75f;
@@ -849,6 +850,27 @@ void UCharacterComponent::BeginPlay()
     }
 }
 
+void UCharacterComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+    // Weak UObject delegates only prevent access after destruction/GC. EndPlay
+    // happens earlier, while the object can still look valid to queued callbacks.
+    // Cancel owned timers and invalidate the async trace generation first.
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().ClearTimer(RagdollCheckTimerHandle);
+        World->GetTimerManager().ClearTimer(WaterReferenceRefreshTimerHandle);
+    }
+    ++RagdollReleaseGroundTraceRequestId;
+    bRagdollReleaseGroundTraceInFlight = false;
+    PendingRagdollReleaseGroundTraceCount = 0;
+    bWaterReferenceMeshLoadComplete = false;
+    OwnerCharacter = nullptr;
+    MeshComp = nullptr;
+    Movement = nullptr;
+    SpringArm = nullptr;
+    Super::EndPlay(EndPlayReason);
+}
+
 void UCharacterComponent::InitializeCrouchSettings()
 {
     if (!IsValid(OwnerCharacter))
@@ -907,6 +929,10 @@ void UCharacterComponent::ApplyCrouchState(bool bShouldCrouch)
 
 void UCharacterComponent::InvalidateWaterReferenceForPendingMeshLoad()
 {
+    if (UWorld* World = GetWorld())
+    {
+        World->GetTimerManager().ClearTimer(WaterReferenceRefreshTimerHandle);
+    }
     WaterReferenceOffsetFromCapsule = FVector::ZeroVector;
     WaterOffset = 0.0f;
     bHasWaterReferenceOffsetFromCapsule = false;
@@ -943,7 +969,7 @@ void UCharacterComponent::RequestWaterReferenceRefreshForCurrentMesh()
     const FTimerDelegate RefreshDelegate = FTimerDelegate::CreateUObject(
         this,
         &UCharacterComponent::RefreshWaterReferenceOffsetFromHead);
-    World->GetTimerManager().SetTimerForNextTick(RefreshDelegate);
+    WaterReferenceRefreshTimerHandle = World->GetTimerManager().SetTimerForNextTick(RefreshDelegate);
 }
 
 void UCharacterComponent::RefreshWaterReferenceOffsetFromHead()
@@ -1430,6 +1456,7 @@ void UCharacterComponent::ResetRagdollRecoveryState(bool bKeepWaterIntent)
     bCheckingRagdollStay = false;
     RagdollWeight = 0.0f;
     RagdollActiveTime = 0.0f;
+    EuphoriaRagdollState.Reset();
     RagdollLowSpeedTime = 0.0f;
     GetUpActiveTime = 0.0f;
     RagdollRecoverySwimLockTime = 0.0f;
@@ -2456,7 +2483,7 @@ void UCharacterComponent::RequestAsyncRagdollReleaseGroundTrace()
         FTraceDelegate TraceDelegate;
         TraceDelegate.BindUObject(this, &UCharacterComponent::OnAsyncRagdollReleaseGroundTraceCompleted);
 
-        World->AsyncLineTraceByChannel(
+        const FTraceHandle Handle = World->AsyncLineTraceByChannel(
             EAsyncTraceType::Multi,
             GetRagdollGroundTraceStart(RagdollLocation, Radius, CharacterGravityUp(Movement.Get())),
             GetRagdollGroundTraceEnd(RagdollLocation, BoneTraceDistance, CharacterGravityUp(Movement.Get())),
@@ -2465,7 +2492,12 @@ void UCharacterComponent::RequestAsyncRagdollReleaseGroundTrace()
             FCollisionResponseParams::DefaultResponseParam,
             &TraceDelegate,
             RequestId);
+        // A request rejected during scene teardown has no completion delegate.
+        // Do not leave release permanently waiting for a callback that cannot run.
+        if (!Handle.IsValid()) --PendingRagdollReleaseGroundTraceCount;
     }
+    if (PendingRagdollReleaseGroundTraceCount == 0)
+        FinishAsyncRagdollReleaseGroundTrace(false);
 }
 
 void UCharacterComponent::OnAsyncRagdollReleaseGroundTraceCompleted(const FTraceHandle& TraceHandle, FTraceDatum& TraceDatum)
@@ -2857,9 +2889,13 @@ void UCharacterComponent::RestoreRagdollCapsuleCollision()
 
 void UCharacterComponent::ActiveRagdoll(ACharacterController *InOwner, USkeletalMeshComponent *SkeletalMesh)
 {
-    if (!InOwner || !SkeletalMesh)
+    if (!IsValid(InOwner) || !IsValid(SkeletalMesh))
         return;
 
+    // This is a state transition, not a per-frame synchronization point. Drain
+    // animation before changing the graph's state and the ownership of its bones.
+    SkeletalMesh->HandleExistingParallelEvaluationTask(true, true);
+    if (!IsValid(InOwner) || !IsValid(SkeletalMesh)) return;
     UCharacterMovementComponent* CharacterMovement = InOwner->GetCharacterMovement();
     const FVector InitialRagdollVelocity = GetInitialRagdollActivationVelocity(InOwner, CharacterMovement, SkeletalMesh);
     LastPreRagdollVelocity = InitialRagdollVelocity;
@@ -2952,7 +2988,7 @@ static void RebaseRecoverySnapshot(UAnimInstance* Anim, USkeletalMeshComponent* 
 
 void UCharacterComponent::DeactiveRagdoll(ACharacterController *InOwner, USkeletalMeshComponent *SkeletalMesh, const FCharacterRagdollEnvironmentState &InReleaseEnvironmentState)
 {
-    if (!InOwner || !SkeletalMesh)
+    if (!IsValid(InOwner) || !IsValid(SkeletalMesh))
         return;
 
     SkeletalMesh->HandleExistingParallelEvaluationTask(true, true);
@@ -3138,6 +3174,7 @@ void UCharacterComponent::FinalizeRagdollRecovery(ACharacterController *InOwner,
     bLandRagdollRecoveryOverridesWater = false;
     GetUpActiveTime = 0.0f;
     RagdollActiveTime = 0.0f;
+    EuphoriaRagdollState.Reset();
     RagdollLowSpeedTime = 0.0f;
     WaterRagdollRecoveryElapsed = 0.0f;
     RagdollRecoverySwimLockTime = bShouldResumeSwimming ? FMath::Max(0.0f, CharacterRagdollTuning::WaterSwimLockAfterRecovery) : 0.0f;
@@ -3299,7 +3336,7 @@ float UCharacterComponent::GetRecoveryPoseBlendWeight() const
 
 void UCharacterComponent::UpdateRagdoll(const float DeltaTime, ACharacterController *InOwner, USkeletalMeshComponent *SkeletalMesh)
 {
-    if (!InOwner || !SkeletalMesh)
+    if (!IsValid(InOwner) || !IsValid(SkeletalMesh))
         return;
 
     if (bIsRagdoll)
@@ -3341,6 +3378,12 @@ void UCharacterComponent::UpdateRagdoll(const float DeltaTime, ACharacterControl
         {
             InOwner->SetActorLocation(Location, false, nullptr, ETeleportType::TeleportPhysics);
         }
+        // Drive Euphoria-style active ragdoll muscle tone & fall-bracing reflexes.
+        RagdollActiveTime += FMath::Max(0.0f, DeltaTime);
+        const float VitalityAlpha = bRagdollInWater ? 0.55f : 1.0f;
+        const FVector GravityUp = IsValid(Movement) ? -Movement->GetGravityDirection() : FVector::UpVector;
+        UCharacterFunctionLibrary::UpdateEuphoriaActiveRagdoll(*SkeletalMesh, GravityUp, VitalityAlpha, DeltaTime, &EuphoriaRagdollState);
+
         UpdateRagdollCameraStabilization(DeltaTime);
         TickStuckRagdollRecovery(DeltaTime, InOwner, SkeletalMesh);
 
@@ -3377,7 +3420,10 @@ void UCharacterComponent::UpdateRagdoll(const float DeltaTime, ACharacterControl
         {
             GetUpActiveTime += DeltaTime;
             RagdollWeight = FMath::Max(0.0f, RagdollWeight - DeltaTime);
-            InOwner->GetCharacterMovement()->DisableMovement();
+            if (UCharacterMovementComponent* CharacterMovement = InOwner->GetCharacterMovement())
+            {
+                CharacterMovement->DisableMovement();
+            }
             if (RagdollWeight == 0.0f)
             {
                 bGettingUp = false;
@@ -3737,14 +3783,62 @@ bool UCharacterComponent::TryTeleportStuckCreativeRagdollAndStandUp(const FVecto
     bIsRagdoll = false;
 
     const FRotator StandRotation = GravityUpright(OwnerCharacter->GetActorRotation(), Movement.Get());
-    OwnerCharacter->SetActorLocationAndRotation(
-        ClearLocation,
-        StandRotation,
-        false,
-        nullptr,
-        ETeleportType::TeleportPhysics);
+    FVector ResolvedLocation = ClearLocation;
+    float DetectedWaterLevel = 0.0f;
+    bool bTeleportedIntoWater = false;
 
+    if (UWorld* World = OwnerCharacter->GetWorld())
+    {
+        const FVector GravityUp = IsValid(Movement) ? (-Movement->GetGravityDirection()).GetSafeNormal() : FVector::UpVector;
+        const float CapsuleHalfH = IsValid(OwnerCharacter->GetCapsuleComponent())
+            ? OwnerCharacter->GetCapsuleComponent()->GetScaledCapsuleHalfHeight()
+            : 88.0f;
+
+        // First move to ClearLocation to test water overlap/surface cleanly.
+        OwnerCharacter->SetActorLocationAndRotation(
+            ResolvedLocation, StandRotation, false, nullptr, ETeleportType::TeleportPhysics);
+        bTeleportedIntoWater = OwnerCharacter->FindDirectWaterLevel(DetectedWaterLevel)
+            && ResolvedLocation.Z <= DetectedWaterLevel + CapsuleHalfH * 0.5f;
+
+        if (!bTeleportedIntoWater)
+        {
+            // Snap downward to the nearest walkable floor so the character stands cleanly instead of freezing in fall pose.
+            FCollisionQueryParams FloorQuery(SCENE_QUERY_STAT(RagdollTeleportFloorSnap), false, OwnerCharacter);
+            FHitResult FloorHit;
+            const FVector TraceStart = ResolvedLocation + GravityUp * 40.0f;
+            const FVector TraceEnd = ResolvedLocation - GravityUp * 2500.0f;
+            if (World->LineTraceSingleByChannel(FloorHit, TraceStart, TraceEnd, ECC_Visibility, FloorQuery)
+                && FloorHit.bBlockingHit && FVector::DotProduct(FloorHit.ImpactNormal, GravityUp) >= 0.45f)
+            {
+                const FVector FloorStandLoc = FloorHit.ImpactPoint + GravityUp * (CapsuleHalfH + 2.0f);
+                ResolvedLocation = ResolveRagdollRecoveryGroundPenetration(FloorStandLoc);
+                OwnerCharacter->SetActorLocationAndRotation(
+                    ResolvedLocation, StandRotation, false, nullptr, ETeleportType::TeleportPhysics);
+                // Re-check if the snapped floor is actually underwater.
+                bTeleportedIntoWater = OwnerCharacter->FindDirectWaterLevel(DetectedWaterLevel)
+                    && ResolvedLocation.Z <= DetectedWaterLevel + CapsuleHalfH * 0.35f;
+            }
+        }
+    }
+    else
+    {
+        OwnerCharacter->SetActorLocationAndRotation(
+            ResolvedLocation, StandRotation, false, nullptr, ETeleportType::TeleportPhysics);
+    }
+
+    bRagdollInWater = bTeleportedIntoWater;
+    bRagdollRecoveryWantsSwimming = bTeleportedIntoWater;
     FinalizeRagdollRecovery(OwnerCharacter, MeshComp);
+
+    if (UCharacterMovementComponent* CharMove = OwnerCharacter->GetCharacterMovement())
+    {
+        CharMove->StopMovementImmediately();
+        CharMove->SetMovementMode(bTeleportedIntoWater ? MOVE_Swimming : MOVE_Walking);
+    }
+    if (UCharacterAnimInstance* AnimInst = Cast<UCharacterAnimInstance>(MeshComp->GetAnimInstance()))
+    {
+        AnimInst->RefreshCharacterAnimationState(0.0f);
+    }
     return true;
 }
 

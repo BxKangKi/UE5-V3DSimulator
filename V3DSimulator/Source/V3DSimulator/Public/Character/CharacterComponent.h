@@ -13,6 +13,7 @@
 #include "CoreMinimal.h"
 #include "Components/ActorComponent.h"
 #include "Engine/EngineTypes.h"
+#include "Character/CharacterFunctionLibrary.h"
 #include "Character/SwimmingSurfaceMath.h"
 #include "CharacterComponent.generated.h"
 
@@ -111,6 +112,7 @@ public:
 
 protected:
     virtual void BeginPlay() override;
+    virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 public:
     // Called by the controller once per tick to update movement and ragdoll recovery.
@@ -317,6 +319,7 @@ private:
 
     float RagdollWeight = 0.0f;
     float RagdollActiveTime = 0.0f;
+    FEuphoriaRagdollState EuphoriaRagdollState;
     float RagdollLowSpeedTime = 0.0f;
     float GetUpActiveTime = 0.0f;
     float RagdollRecoverySwimLockTime = 0.0f;
@@ -363,6 +366,8 @@ private:
     FCharacterRagdollEnvironmentState RagdollEnvironmentState;
 
     FTimerHandle RagdollCheckTimerHandle;
+    /** Cancellable deferred sample; an older mesh must not sample a replacement's pose. */
+    FTimerHandle WaterReferenceRefreshTimerHandle;
 
     FVector CapturedMeshLocation;
     FRotator CapturedMeshRotation;

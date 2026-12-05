@@ -43,7 +43,7 @@ void UWeatherRuntimeSubsystem::ApplyWeather(const FString& InPreset, float InInt
     EnsureActorForCurrentWorld();
     if (!bPendingEnabled)
     {
-        DestroyActor();
+        ClearWeather();
         return;
     }
 
@@ -57,7 +57,8 @@ void UWeatherRuntimeSubsystem::ClearWeather()
 {
     bPendingEnabled = false;
     PendingIntensity = 0.0f;
-    DestroyActor();
+    if (IsValid(ActiveWeatherActor))
+        ActiveWeatherActor->ConfigureWeather(TEXT("clear"), 0.f, WeatherCamera.Get());
 }
 
 void UWeatherRuntimeSubsystem::EnsureActorForCurrentWorld()

@@ -18,6 +18,7 @@
 class AActor;
 class USceneComponent;
 class UWorldData;
+class UMaterialInterface;
 
 /**
  * Runtime owner for weather state and the editor-assigned weather effect actor.
@@ -25,7 +26,7 @@ class UWorldData;
  * Design goals:
  * - config.json owns deterministic weather tick/range settings;
  * - the subsystem owns no permanent world actor reference across level travel;
- * - clear weather destroys the spawned effect actor, releasing Niagara/material resources;
+ * - clear weather stops precipitation and retires the actor after the stored surface water dries;
  * - all UObject work is game-thread only;
  * - console and future chat commands use the same ApplyWeather entry point.
  */
@@ -37,7 +38,7 @@ class V3DSIMULATOR_API UWeatherSubsystem : public UGameInstanceSubsystem
 public:
     virtual void Deinitialize() override;
 
-    void ConfigureWeatherActorClass(TSubclassOf<AActor> InWeatherActorClass);
+    void ConfigureWeatherAssets(TSubclassOf<AActor> InWeatherActorClass, UMaterialInterface* InSurfaceMaterial);
     void ConfigureFromWorldData(UWorldData* InWorldData);
     void SetWeatherCamera(USceneComponent* InCamera);
 
@@ -46,6 +47,9 @@ public:
 
     /** Explicitly releases the effect actor and timer. Safe to call repeatedly during world teardown. */
     void StopWeather();
+
+    /** End this world session, including any snow or water still drying on its receivers. */
+    void ShutdownWeather();
 
     UFUNCTION(BlueprintPure, Category="Weather")
     FString GetCurrentWeatherPreset() const { return CurrentPreset; }
@@ -59,6 +63,8 @@ public:
 private:
     UPROPERTY(Transient)
     TSubclassOf<AActor> WeatherActorClass;
+
+    UPROPERTY(Transient) TObjectPtr<UMaterialInterface> SurfaceMaterial;
 
     UPROPERTY(Transient)
     TObjectPtr<UWorldData> WorldData;
@@ -76,6 +82,10 @@ private:
     int32 RemainingWeatherTicks = 0;
     bool bWeatherSystemEnabled = false;
     bool bCommandOverrideActive = false;
+    // Blueprint weather events may request another state while one is being published.
+    // Coalesce re-entrant publication onto the next game tick instead of recursing.
+    bool bApplyingEffectActorState = false;
+    bool bPendingEffectActorState = false;
 
     void RestartTickTimer();
     void WeatherTick();

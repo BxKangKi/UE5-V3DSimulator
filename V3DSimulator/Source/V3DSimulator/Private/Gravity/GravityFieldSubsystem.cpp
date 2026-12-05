@@ -119,7 +119,14 @@ void UGravityFieldSubsystem::BeforeActorTick(UWorld* World, ELevelTick TickType,
             CurrentAccelerations.FindOrAdd(Weak).Add(Bone, Acceleration);
             const bool Changed = !Last || !Last->Equals(Acceleration, 0.01);
             if (Changed) Body->WakeInstance();
-            if (Body->IsInstanceAwake()) Body->AddForce(Acceleration - WorldAcceleration, true, true);
+            if (Body->IsInstanceAwake())
+            {
+                const FVector NetAcceleration = (Acceleration - WorldAcceleration).GetClampedToMaxSize(25000.0);
+                if (!NetAcceleration.ContainsNaN() && !NetAcceleration.IsNearlyZero())
+                {
+                    Body->AddForce(NetAcceleration, true, true);
+                }
+            }
         };
         if (USkeletalMeshComponent* Skeletal = Cast<USkeletalMeshComponent>(Component))
         {

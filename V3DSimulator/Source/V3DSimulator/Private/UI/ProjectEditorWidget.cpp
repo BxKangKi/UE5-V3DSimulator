@@ -3309,6 +3309,56 @@ namespace
             }
         }
     }
+
+    FString BuildArrayItemSummaryLabel(const int32 Index, const FString& ArrayKey, const TSharedPtr<FJsonObject>& Obj, const int32 FieldCount)
+    {
+        FString PrimaryTag;
+        FString SecondaryTag;
+        if (Obj.IsValid())
+        {
+            static const TCHAR* PrimaryKeys[] = {
+                TEXT("DisplayName"), TEXT("Name"), TEXT("MaterialName"), TEXT("BoneName"),
+                TEXT("NodeName"), TEXT("Key"), TEXT("ID"), TEXT("Surface")
+            };
+            for (const TCHAR* Candidate : PrimaryKeys)
+            {
+                FString Found;
+                if (Obj->TryGetStringField(Candidate, Found) && !Found.IsEmpty())
+                {
+                    PrimaryTag = Found;
+                    break;
+                }
+            }
+
+            FString TypeVal;
+            if (Obj->TryGetStringField(TEXT("Type"), TypeVal) && !TypeVal.IsEmpty())
+            {
+                if (PrimaryTag.IsEmpty()) PrimaryTag = TypeVal;
+                else if (!PrimaryTag.Equals(TypeVal, ESearchCase::IgnoreCase)) SecondaryTag = TypeVal;
+            }
+            else if (ArrayKey == TEXT("Biomes"))
+            {
+                FString ShapeVal;
+                if (Obj->TryGetStringField(TEXT("Shape"), ShapeVal) && !ShapeVal.IsEmpty()
+                    && !PrimaryTag.Equals(ShapeVal, ESearchCase::IgnoreCase))
+                {
+                    SecondaryTag = ShapeVal;
+                }
+            }
+        }
+
+        FString Summary = FString::Printf(TEXT("[%d]"), Index);
+        if (!PrimaryTag.IsEmpty())
+        {
+            Summary += TEXT(" ") + PrimaryTag;
+        }
+        if (!SecondaryTag.IsEmpty())
+        {
+            Summary += TEXT(" / ") + SecondaryTag;
+        }
+        Summary += FString::Printf(TEXT(" (%d fields)"), FieldCount);
+        return Summary;
+    }
 }
 
 void UProjectEditorWidget::AddObject(const TSharedPtr<FJsonObject>& Object, const TSharedPtr<FJsonObject>& Suggested,
@@ -3517,44 +3567,130 @@ void UProjectEditorWidget::AddObject(const TSharedPtr<FJsonObject>& Object, cons
         {
             auto Nested = SNew(SVerticalBox);
             const auto& Array = Value->AsArray();
+            const TSharedPtr<FJsonObject> SharedEntryTemplate = V3DProjectEditor::EntryTemplate(Key);
             for (int32 I = 0; I < FMath::Min(Array.Num(), 128); ++I)
             {
                 if (--FormRowsRemaining < 0) break;
                 auto Entry = Array[I];
                 if (!Entry.IsValid()) continue;
 
-                auto ItemBody = SNew(SVerticalBox);
-                ItemBody->AddSlot().AutoHeight().Padding(0, 0, 0, 6)[MakeEditorButton(*FString::Printf(TEXT("Remove [%d]"), I), [this, Object, Key, I]
+                const FString ItemPath = FString::Printf(TEXT("%s[%d]"), *SectionPath, I);
+                const auto RemoveItemButton = MakeEditorButton(*FString::Printf(TEXT("Remove [%d]"), I), [this, Object, Key, I, SectionPath]
                 {
                     if (bRawDirty) return;
                     const TArray<TSharedPtr<FJsonValue>>* ExistingArr = nullptr;
                     if (!Object->TryGetArrayField(Key, ExistingArr) || !ExistingArr) return;
                     Remember(); TArray<TSharedPtr<FJsonValue>> Values = *ExistingArr;
-                    if (Values.IsValidIndex(I)) Values.RemoveAt(I);
-                    Object->SetArrayField(Key, Values); Changed();
-                })];
-                if (Entry->Type == EJson::Object) AddObject(Entry->AsObject(), V3DProjectEditor::EntryTemplate(Key), ItemBody, Depth + 1, Key, FString::Printf(TEXT("%s[%d]"), *SectionPath, I));
-                else ItemBody->AddSlot().AutoHeight()[SNew(SEditableTextBox).Style(&EditorInputStyle).Text(Text(ValueText(Entry)))
-                    .OnTextCommitted_Lambda([this, Object, Key, I, Entry](const FText& T, ETextCommit::Type)
+                    const int32 OldCount = Values.Num();
+                    if (Values.IsValidIndex(I))
                     {
-                        if (bBusy || bRawDirty || bRebuildingForm || bFormRefreshPending) return;
-                        if (T.ToString() == ValueText(Entry)) return;
-                        TSharedPtr<FJsonValue> Updated;
-                        if (Entry->Type == EJson::String) Updated = MakeShared<FJsonValueString>(T.ToString());
-                        else
+                        Values.RemoveAt(I);
+                        // Keep per-item expand states aligned after removing an index.
+                        for (int32 ShiftIdx = I; ShiftIdx + 1 < OldCount; ++ShiftIdx)
                         {
-                            const auto P = FSafeFileIO::ParseJsonText(TEXT("{\"v\":") + T.ToString() + TEXT("}"), TEXT("Array item"));
-                            if (!P.IsSuccess() || !P.JsonObject.IsValid()) { Message = P.Error; return; }
-                            const auto* Found = P.JsonObject->Values.Find(TEXT("v"));
-                            if (!Found || !Found->IsValid()) { Message = TEXT("Invalid array item value."); return; }
-                            Updated = *Found;
+                            const FString CurPath = FString::Printf(TEXT("%s[%d]"), *SectionPath, ShiftIdx);
+                            const FString NextPath = FString::Printf(TEXT("%s[%d]"), *SectionPath, ShiftIdx + 1);
+                            if (const bool* NextState = ExpandedSectionStates.Find(NextPath))
+                            {
+                                ExpandedSectionStates.Add(CurPath, *NextState);
+                            }
+                            else
+                            {
+                                ExpandedSectionStates.Remove(CurPath);
+                            }
                         }
-                        const TArray<TSharedPtr<FJsonValue>>* ExistingArr = nullptr;
-                        if (!Object->TryGetArrayField(Key, ExistingArr) || !ExistingArr) return;
-                        Remember(); TArray<TSharedPtr<FJsonValue>> Values = *ExistingArr;
-                        if (Values.IsValidIndex(I)) Values[I] = Updated;
-                        Object->SetArrayField(Key, Values); Changed();
-                    })];
+                        ExpandedSectionStates.Remove(FString::Printf(TEXT("%s[%d]"), *SectionPath, OldCount - 1));
+                    }
+                    Object->SetArrayField(Key, Values); Changed();
+                });
+
+                TSharedPtr<SWidget> ItemContent;
+                if (Entry->Type == EJson::Object)
+                {
+                    const TSharedPtr<FJsonObject> EntryObj = Entry->AsObject();
+                    const int32 EffectiveFieldCount = FMath::Max(
+                        EntryObj.IsValid() ? EntryObj->Values.Num() : 0,
+                        SharedEntryTemplate.IsValid() ? SharedEntryTemplate->Values.Num() : 0);
+
+                    if (EffectiveFieldCount > 1)
+                    {
+                        // Multi-field array element (e.g., Lights, Colliders, Biomes): wrap in its own
+                        // collapsible SExpandableArea with a compact summary header and Remove button.
+                        auto EntryFieldsBox = SNew(SVerticalBox);
+                        AddObject(EntryObj, SharedEntryTemplate, EntryFieldsBox, Depth + 1, Key, ItemPath);
+                        const bool* SavedItemExpand = ExpandedSectionStates.Find(ItemPath);
+                        const bool bExpandItem = SavedItemExpand ? *SavedItemExpand : false;
+                        const FString ItemLabel = BuildArrayItemSummaryLabel(I, Key, EntryObj, EffectiveFieldCount);
+
+                        ItemContent = SNew(SHorizontalBox)
+                            + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Top)
+                            [
+                                SNew(SExpandableArea)
+                                .InitiallyCollapsed(!bExpandItem)
+                                .OnAreaExpansionChanged_Lambda([WeakExpandSelf, ItemPath](bool bIsExpanded)
+                                {
+                                    if (UProjectEditorWidget* Self = WeakExpandSelf.Get())
+                                    {
+                                        Self->ExpandedSectionStates.Add(ItemPath, bIsExpanded);
+                                    }
+                                })
+                                .BorderImage(WhiteBrush)
+                                .BorderBackgroundColor(Palette.Panel)
+                                .BodyBorderImage(WhiteBrush)
+                                .BodyBorderBackgroundColor(Palette.Background)
+                                .Padding(FMargin(8.f, 6.f))
+                                .HeaderContent()
+                                [
+                                    SNew(STextBlock)
+                                    .TextStyle(&EditorTextStyle)
+                                    .ColorAndOpacity(FSlateColor(Palette.Text))
+                                    .Text(Text(ItemLabel))
+                                ]
+                                .BodyContent()
+                                [
+                                    EntryFieldsBox
+                                ]
+                            ]
+                            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Top).Padding(6.f, 2.f, 0.f, 0.f)
+                            [
+                                RemoveItemButton
+                            ];
+                    }
+                    else
+                    {
+                        auto ItemBody = SNew(SVerticalBox);
+                        ItemBody->AddSlot().AutoHeight().Padding(0, 0, 0, 6)[RemoveItemButton];
+                        AddObject(EntryObj, SharedEntryTemplate, ItemBody, Depth + 1, Key, ItemPath);
+                        ItemContent = ItemBody;
+                    }
+                }
+                else
+                {
+                    auto ItemBody = SNew(SVerticalBox);
+                    ItemBody->AddSlot().AutoHeight().Padding(0, 0, 0, 6)[RemoveItemButton];
+                    ItemBody->AddSlot().AutoHeight()[SNew(SEditableTextBox).Style(&EditorInputStyle).Text(Text(ValueText(Entry)))
+                        .OnTextCommitted_Lambda([this, Object, Key, I, Entry](const FText& T, ETextCommit::Type)
+                        {
+                            if (bBusy || bRawDirty || bRebuildingForm || bFormRefreshPending) return;
+                            if (T.ToString() == ValueText(Entry)) return;
+                            TSharedPtr<FJsonValue> Updated;
+                            if (Entry->Type == EJson::String) Updated = MakeShared<FJsonValueString>(T.ToString());
+                            else
+                            {
+                                const auto P = FSafeFileIO::ParseJsonText(TEXT("{\"v\":") + T.ToString() + TEXT("}"), TEXT("Array item"));
+                                if (!P.IsSuccess() || !P.JsonObject.IsValid()) { Message = P.Error; return; }
+                                const auto* Found = P.JsonObject->Values.Find(TEXT("v"));
+                                if (!Found || !Found->IsValid()) { Message = TEXT("Invalid array item value."); return; }
+                                Updated = *Found;
+                            }
+                            const TArray<TSharedPtr<FJsonValue>>* ExistingArr = nullptr;
+                            if (!Object->TryGetArrayField(Key, ExistingArr) || !ExistingArr) return;
+                            Remember(); TArray<TSharedPtr<FJsonValue>> Values = *ExistingArr;
+                            if (Values.IsValidIndex(I)) Values[I] = Updated;
+                            Object->SetArrayField(Key, Values); Changed();
+                        })];
+                    ItemContent = ItemBody;
+                }
 
                 Nested->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
                 [
@@ -3568,20 +3704,26 @@ void UProjectEditorWidget::AddObject(const TSharedPtr<FJsonObject>& Object, cons
                         .BorderBackgroundColor(CardFillColor(Palette, bDarkMode, I, false))
                         .Padding(FMargin(8.f, 6.f))
                         [
-                            ItemBody
+                            ItemContent.ToSharedRef()
                         ]
                     ]
                 ];
             }
-            Nested->AddSlot().AutoHeight().Padding(0, 2, 0, 0)[MakeEditorButton(TEXT("Append item"), [this, Object, Key]
+            Nested->AddSlot().AutoHeight().Padding(0, 2, 0, 0)[MakeEditorButton(TEXT("Append item"), [this, Object, Key, SectionPath]
             {
                 if (bRawDirty) return;
                 const TArray<TSharedPtr<FJsonValue>>* ExistingArr = nullptr;
                 if (!Object->TryGetArrayField(Key, ExistingArr) || !ExistingArr) return;
                 Remember(); TArray<TSharedPtr<FJsonValue>> Values = *ExistingArr;
+                const int32 NewIndex = Values.Num();
                 if (Key == TEXT("Sounds") || Key == TEXT("WheelMeshNames")) Values.Add(MakeShared<FJsonValueString>(TEXT("")));
                 else if (Key == TEXT("WheelHeightOffsets")) Values.Add(MakeShared<FJsonValueNumber>(0));
-                else Values.Add(MakeShared<FJsonValueObject>(V3DProjectEditor::EntryTemplate(Key)));
+                else
+                {
+                    Values.Add(MakeShared<FJsonValueObject>(V3DProjectEditor::EntryTemplate(Key)));
+                    // Auto-expand newly appended multi-field item for immediate editing.
+                    ExpandedSectionStates.Add(FString::Printf(TEXT("%s[%d]"), *SectionPath, NewIndex), true);
+                }
                 Object->SetArrayField(Key, Values); Changed();
             })];
             const bool* SavedArrExpand = ExpandedSectionStates.Find(SectionPath);

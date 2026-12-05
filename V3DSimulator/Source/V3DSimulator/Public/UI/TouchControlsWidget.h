@@ -123,6 +123,7 @@ private:
     bool bLeftClickStartedWhileAiming = false;
     bool bHasSentNonZeroStick = false;
     bool bCrouchToggled = false;
+    bool bTouchSprintActive = false;
     bool bLastAimActiveVisual = false;
 
     static constexpr float BaseStickDiameter = 192.0f;

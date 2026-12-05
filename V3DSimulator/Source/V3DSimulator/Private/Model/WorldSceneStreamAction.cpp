@@ -40,6 +40,7 @@
 #include "System/V3DRuntimeSafety.h"
 #include "TimerManager.h"
 #include "UObject/UObjectGlobals.h"
+#include "UObject/StrongObjectPtr.h"
 #include "World/WaterActor.h"
 
 struct FWorldSceneStreamPlan
@@ -51,6 +52,7 @@ struct FWorldSceneStreamPlan
     TArray<FName> InvalidWaterNodes;
     TArray<FName> PendingLoadNodes;
     TArray<FName> PendingUnloadNodes;
+    TSet<FName> PendingUnloadNodeSet;
     TArray<FName> PendingLoadWaterNodes;
     TArray<FName> PendingUnloadWaterNodes;
     TArray<FWorldSceneUnavailableRegion> UnavailableRegions;
@@ -551,6 +553,7 @@ void UWorldSceneStreamAction::AbortAndRelease(UStaticMesh* OrphanedMesh)
     bInstancePreparationInFlight = false;
     PendingLoadNodes.Empty();
     PendingUnloadNodes.Empty();
+    PendingUnloadNodeSet.Empty();
     PendingLoadWaterNodes.Empty();
     PendingUnloadWaterNodes.Empty();
     bRetryMeshLoadPending = false;
@@ -582,6 +585,8 @@ void UWorldSceneStreamAction::AbortAndRelease(UStaticMesh* OrphanedMesh)
     SkippedProgressChunkSize = 1;
 
     bWaitingForMeshCallback = false;
+    TreeWaitStartedAt = 0.0;
+    bForcedTreeBuild = false;
     CurrentRenderObservers.Empty();
     ObserverLocations.Empty();
     Asset = nullptr;
@@ -691,6 +696,16 @@ void UWorldSceneStreamAction::StartStreamPlanAsync()
             BuildNativeStreamPlan(Plan, Loaded, OwnerTransform, PlanningObserverLocations,
                 PlanningDistance, PlanningMaxDistanceCm, PlanningUnloadMultiplier, bPlanningRenderOnly, Cancellation);
             if (Cancellation->GetValue() != 0) return;
+            // A time-sliced unload previously rebuilt all remaining names on every frame,
+            // turning large departures into quadratic hashing/allocation work. Build this
+            // membership table once, off the game thread; the game thread retires names
+            // as they are unloaded and releases the table when unloading completes.
+            Plan.PendingUnloadNodeSet.Reserve(Plan.PendingUnloadNodes.Num());
+            for (int32 Index = 0; Index < Plan.PendingUnloadNodes.Num(); ++Index)
+            {
+                if ((Index & 255) == 0 && Cancellation->GetValue() != 0) return;
+                Plan.PendingUnloadNodeSet.Add(Plan.PendingUnloadNodes[Index]);
+            }
             FSafeFileIO::DispatchTrackedGameThread(
                 [WeakThis, Serial, Plan = MoveTemp(Plan)]() mutable
                 {
@@ -719,6 +734,7 @@ void UWorldSceneStreamAction::ApplyPreparedPlan(FWorldSceneStreamPlan&& Plan, co
         AbortAndRelease();
         return;
     }
+    const TStrongObjectPtr<UWorldSceneStreamAction> ActionPin(this);
     bPreparationInFlight = false;
 
     NodeMap = MoveTemp(Plan.NodeMap);
@@ -727,6 +743,7 @@ void UWorldSceneStreamAction::ApplyPreparedPlan(FWorldSceneStreamPlan&& Plan, co
     LoadedWaterNodes = MoveTemp(Plan.LoadedWaterNodes);
     PendingLoadNodes = MoveTemp(Plan.PendingLoadNodes);
     PendingUnloadNodes = MoveTemp(Plan.PendingUnloadNodes);
+    PendingUnloadNodeSet = MoveTemp(Plan.PendingUnloadNodeSet);
     PendingLoadWaterNodes = MoveTemp(Plan.PendingLoadWaterNodes);
     PendingUnloadWaterNodes = MoveTemp(Plan.PendingUnloadWaterNodes);
 
@@ -736,6 +753,7 @@ void UWorldSceneStreamAction::ApplyPreparedPlan(FWorldSceneStreamPlan&& Plan, co
         {
             if (IsValid(WaterPtr->Get())) WaterPtr->Get()->Destroy();
         }
+        if (bAbortRequested || !IsValid(OwnerActor)) return;
         WaterActorMap.Remove(InvalidWaterName);
     }
 
@@ -779,6 +797,8 @@ void UWorldSceneStreamAction::ReleaseActionReferences()
     }
 
     bWaitingForMeshCallback = false;
+    TreeWaitStartedAt = 0.0;
+    bForcedTreeBuild = false;
     CurrentRenderObservers.Empty();
     ObserverLocations.Empty();
     Asset = nullptr;
@@ -800,6 +820,7 @@ void UWorldSceneStreamAction::ReleaseActionReferences()
     bInstancePreparationInFlight = false;
     PendingLoadNodes.Empty();
     PendingUnloadNodes.Empty();
+    PendingUnloadNodeSet.Empty();
     PendingLoadWaterNodes.Empty();
     PendingUnloadWaterNodes.Empty();
     TotalOperationCount = 0;
@@ -924,13 +945,21 @@ int32 UWorldSceneStreamAction::ApplyInstanceBatch(int32 MaxCount)
     for (const FName Name : Added)
     {
         if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return 0;
-        const FModelNodeData& Node = NodeMap.FindChecked(Name);
-        if (const auto* MeshData = MeshMap.Find(Node.MeshName)) SpawnStreamComponents(Name, Node, MeshData->Data);
+        const FModelNodeData* Node = NodeMap.Find(Name);
+        if (!Node)
+        {
+            FailGroup(TEXT("InstancePreparation"), TEXT("Prepared node is missing from the active plan"), Name);
+            return 0;
+        }
+        if (const auto* MeshData = MeshMap.Find(Node->MeshName)) SpawnStreamComponents(Name, *Node, MeshData->Data);
         if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return 0;
         if (UWorld* World = OwnerActor->GetWorld())
             if (auto* Gate = World->GetSubsystem<UStreamingMovementGateSubsystem>())
                 Gate->SetModelRegionAvailable(MeshActor.Get(), Name, FBox(ForceInit), true);
     }
+    // The final gate update can also re-enter streaming. A cancelled/failed partial
+    // batch owns no remaining cursor state; do not advance offsets into cleared arrays.
+    if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return 0;
     if (!bAdded) { FailGroup(TEXT("AddInstances"), TEXT("Batch registration failed; completed pages retained")); return 0; }
     CurrentLoadIndex += Count; PreparedInstanceOffset += Count;
     if (PreparedInstanceOffset == PreparedInstances.Num()) { PreparedInstances.Reset(); PreparedInstanceOffset = 0; }
@@ -942,6 +971,9 @@ void UWorldSceneStreamAction::ProcessChunk()
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::ProcessChunk"))) return;
     if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(OwnerActor->GetWorld()))
     { AbortAndRelease(); return; }
+    // Progress/spawn/overlap callbacks may clear both the root and the owning scene's
+    // reference. Keep this action alive until the current synchronous stack unwinds.
+    const TStrongObjectPtr<UWorldSceneStreamAction> ActionPin(this);
     const double SliceStartSeconds = FPlatformTime::Seconds();
     const double SliceBudgetSeconds = FMath::Min(
         static_cast<double>(FMath::Clamp(FrameTimeBudgetMs, 0.25f, 1.5f)) * 0.001,
@@ -959,7 +991,9 @@ void UWorldSceneStreamAction::ProcessChunk()
     bool bProgressChanged = false;
     const auto HasSliceBudget = [&]()
     {
-        return OperationsThisSlice < ChunkSize && (OperationsThisSlice == 0 || (FPlatformTime::Seconds() - SliceStartSeconds) < SliceBudgetSeconds);
+        return !bAbortRequested && IsValid(OwnerActor) && IsValid(OwnerActor->GetWorld())
+            && OperationsThisSlice < ChunkSize
+            && (OperationsThisSlice == 0 || (FPlatformTime::Seconds() - SliceStartSeconds) < SliceBudgetSeconds);
     };
     // Large chunks also have many gate regions. Register these within the same frame budget
     // instead of an unbounded game-thread loop in ApplyPreparedPlan.
@@ -981,34 +1015,34 @@ void UWorldSceneStreamAction::ProcessChunk()
     int32 UnloadsThisSlice = 0;
     while (CurrentUnloadWaterIndex < PendingUnloadWaterNodes.Num() && UnloadsThisSlice < UnloadQuota && HasSliceBudget())
     { ProcessUnloadWaterNode(PendingUnloadWaterNodes[CurrentUnloadWaterIndex++]); ++OperationsThisSlice; ++UnloadsThisSlice; bProgressChanged = true; }
-    TSet<FName> RemainingUnloadSet;
-    if (CurrentUnloadIndex < PendingUnloadNodes.Num() && IsValid(MeshActor))
-    {
-        RemainingUnloadSet.Reserve(PendingUnloadNodes.Num() - CurrentUnloadIndex);
-        for (int32 UIdx = CurrentUnloadIndex; UIdx < PendingUnloadNodes.Num(); ++UIdx)
-        {
-            RemainingUnloadSet.Add(PendingUnloadNodes[UIdx]);
-        }
-    }
     while (CurrentUnloadIndex < PendingUnloadNodes.Num() && UnloadsThisSlice < UnloadQuota && HasSliceBudget())
     {
         const FName UnloadNode = PendingUnloadNodes[CurrentUnloadIndex];
-        if (IsValid(MeshActor) && !MeshActor->IsNodeLoaded(UnloadNode))
+        // A whole-page unload can retire names that still occur later in the sorted
+        // queue. Skip retired names even if a callback has since reloaded that name.
+        if (!PendingUnloadNodeSet.Contains(UnloadNode)
+            || (IsValid(MeshActor) && !MeshActor->IsNodeLoaded(UnloadNode)))
         {
+            PendingUnloadNodeSet.Remove(UnloadNode);
             ++CurrentUnloadIndex; continue;
         }
         if (IsValid(MeshActor) && !MeshActor->CanMutateNode(UnloadNode)) break;
         TArray<FName> WholePageRemoved;
-        if (IsValid(MeshActor) && MeshActor->UnloadWholeClusterPageForNode(UnloadNode, RemainingUnloadSet, WholePageRemoved))
+        if (IsValid(MeshActor) && MeshActor->UnloadWholeClusterPageForNode(UnloadNode, PendingUnloadNodeSet, WholePageRemoved))
         {
-            for (const FName& RemovedName : WholePageRemoved)
+            // Retire page membership before destruction callbacks can add new nodes.
+            // An already-unloaded/reloaded name must never authorize a later page removal.
+            for (const FName RemovedName : WholePageRemoved) PendingUnloadNodeSet.Remove(RemovedName);
+            for (const FName RemovedName : WholePageRemoved)
             {
                 DestroyStreamComponents(RemovedName);
             }
             ++CurrentUnloadIndex; ++OperationsThisSlice; ++UnloadsThisSlice; bProgressChanged = true;
             continue;
         }
-        ProcessUnloadNode(PendingUnloadNodes[CurrentUnloadIndex++]); ++OperationsThisSlice; ++UnloadsThisSlice; bProgressChanged = true;
+        ++CurrentUnloadIndex;
+        PendingUnloadNodeSet.Remove(UnloadNode);
+        ProcessUnloadNode(UnloadNode); ++OperationsThisSlice; ++UnloadsThisSlice; bProgressChanged = true;
     }
     // A fallback starts on a later slice, after the previous native callback has unwound
     // and released its world pin. Never submit a second build from inside that callback.
@@ -1054,9 +1088,18 @@ void UWorldSceneStreamAction::ProcessChunk()
     { ProcessUnloadWaterNode(PendingUnloadWaterNodes[CurrentUnloadWaterIndex++]); ++OperationsThisSlice; bProgressChanged = true; }
     while (CurrentUnloadIndex < PendingUnloadNodes.Num() && HasSliceBudget())
     {
-        if (IsValid(MeshActor) && !MeshActor->CanMutateNode(PendingUnloadNodes[CurrentUnloadIndex])) break;
-        ProcessUnloadNode(PendingUnloadNodes[CurrentUnloadIndex++]); ++OperationsThisSlice; bProgressChanged = true;
+        const FName UnloadNode = PendingUnloadNodes[CurrentUnloadIndex];
+        if (!PendingUnloadNodeSet.Contains(UnloadNode)) { ++CurrentUnloadIndex; continue; }
+        if (IsValid(MeshActor) && !MeshActor->CanMutateNode(UnloadNode)) break;
+        ++CurrentUnloadIndex;
+        PendingUnloadNodeSet.Remove(UnloadNode);
+        ProcessUnloadNode(UnloadNode); ++OperationsThisSlice; bProgressChanged = true;
     }
+    // Native component callbacks may have cancelled us before the progress callback.
+    // Do not flush mesh work, advance ownership, or broadcast completion for a dead scene.
+    if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(OwnerActor->GetWorld()))
+    { AbortAndRelease(); return; }
+    if (CurrentUnloadIndex >= PendingUnloadNodes.Num()) PendingUnloadNodeSet.Empty();
     const bool bNodeWorkFinished = CurrentLoadIndex >= PendingLoadNodes.Num()
         && CurrentUnloadIndex >= PendingUnloadNodes.Num() && !bIsLoading;
     if (IsValid(MeshActor)) MeshActor->FlushInstanceRenderUpdates(bNodeWorkFinished);
@@ -1065,14 +1108,42 @@ void UWorldSceneStreamAction::ProcessChunk()
     // dereference references or reschedule the action after a user callback invalidates them.
     if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(OwnerActor->GetWorld()))
     { AbortAndRelease(); return; }
-    if (CurrentUnavailableRegionIndex >= PendingUnavailableRegions.Num()
+    const bool bAllStreamingOpsFinished =
+        CurrentUnavailableRegionIndex >= PendingUnavailableRegions.Num()
         && CurrentSkippedOperationIndex >= TotalSkippedOperationCount
         && CurrentLoadIndex >= PendingLoadNodes.Num() && CurrentUnloadIndex >= PendingUnloadNodes.Num()
-        && CurrentLoadWaterIndex >= PendingLoadWaterNodes.Num() && CurrentUnloadWaterIndex >= PendingUnloadWaterNodes.Num() && !bIsLoading
-        && (!IsValid(MeshActor) || MeshActor->AreChunkTreesReady()))
+        && CurrentLoadWaterIndex >= PendingLoadWaterNodes.Num() && CurrentUnloadWaterIndex >= PendingUnloadWaterNodes.Num() && !bIsLoading;
+    bool bChunkTreesReady = !IsValid(MeshActor) || MeshActor->AreChunkTreesReady();
+    if (bAllStreamingOpsFinished && !bChunkTreesReady && IsValid(MeshActor))
+    {
+        const double NowSeconds = FPlatformTime::Seconds();
+        if (TreeWaitStartedAt <= 0.0)
+        {
+            TreeWaitStartedAt = NowSeconds;
+        }
+        else if (!bForcedTreeBuild && NowSeconds - TreeWaitStartedAt >= 3.0)
+        {
+            bForcedTreeBuild = true;
+            MeshActor->ForceCompleteChunkTrees();
+            bChunkTreesReady = MeshActor->AreChunkTreesReady();
+        }
+        else if (NowSeconds - TreeWaitStartedAt >= 6.0)
+        {
+            UE_LOG(LogTemp, Warning,
+                TEXT("HISM cluster tree build timed out after 6s for group '%s'; completing stream pass to prevent 96%% startup stall."),
+                *GroupName.ToString());
+            bChunkTreesReady = true;
+        }
+    }
+    if (bAllStreamingOpsFinished && bChunkTreesReady)
     {
         UWorld* World = OwnerActor->GetWorld();
         if (IsValid(World)) World->GetTimerManager().ClearTimer(ProcessTimerHandle);
+        // Progress handlers can cancel. Publish progress before moving water ownership
+        // into the completion value, so cancellation can still preserve/destroy every actor.
+        Progress.Broadcast(GroupName, 1.0f);
+        if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(OwnerActor->GetWorld()))
+        { AbortAndRelease(); return; }
         FWorldSceneStreamResult Result;
         Result.GroupName = GroupName;
         Result.bWaterGroup = bWaterGroup;
@@ -1085,7 +1156,6 @@ void UWorldSceneStreamAction::ProcessChunk()
         Result.WaterNodeMap = MoveTemp(WaterNodeMap);
         Result.LoadedWaterNodes = MoveTemp(LoadedWaterNodes);
         Result.WaterActorMap = MoveTemp(WaterActorMap);
-        Progress.Broadcast(GroupName, 1.0f);
         Completed.Broadcast(Result);
         ReleaseActionReferences();
         return;
@@ -1106,7 +1176,7 @@ void UWorldSceneStreamAction::ProcessChunk()
 }
 
 
-void UWorldSceneStreamAction::ProcessLoadWaterNode(const FName& Name)
+void UWorldSceneStreamAction::ProcessLoadWaterNode(const FName Name)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::ProcessLoadWaterNode")))
     {
@@ -1136,46 +1206,65 @@ void UWorldSceneStreamAction::ProcessLoadWaterNode(const FName& Name)
     Params.Owner = OwnerActor.Get();
     Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
+    // SpawnActor runs construction scripts and OnActorSpawned delegates synchronously.
+    // Those callbacks may cancel this action and free WaterNodeMap/PendingLoadWaterNodes.
+    // Keep only value snapshots across that boundary (including Name, passed by value).
+    const FTransform WaterTransform = WaterInfo->Transform;
+    const TStrongObjectPtr<UWorldSceneStreamAction> ActionPin(this);
+    const TWeakObjectPtr<UWorld> WeakWorld(World);
     UClass* WaterSpawnClass = WaterClass ? WaterClass.Get() : AWaterActor::StaticClass();
-    AWaterActor* WaterActor = World->SpawnActor<AWaterActor>(WaterSpawnClass, WaterInfo->Transform, Params);
+    AWaterActor* WaterActor = World->SpawnActor<AWaterActor>(WaterSpawnClass, WaterTransform, Params);
+    if (bAbortRequested || !IsValid(OwnerActor) || !WeakWorld.IsValid())
+    {
+        if (IsValid(WaterActor)) WaterActor->Destroy();
+        return;
+    }
     if (!IsValid(WaterActor) && WaterSpawnClass != AWaterActor::StaticClass())
     {
         UE_LOG(LogTemp, Warning,
             TEXT("Configured water actor class failed for streamed ;WATER node; retrying native AWaterActor. Class=%s Node=%s"),
             *GetNameSafe(WaterSpawnClass), *Name.ToString());
-        WaterActor = World->SpawnActor<AWaterActor>(AWaterActor::StaticClass(), WaterInfo->Transform, Params);
+        WaterActor = World->SpawnActor<AWaterActor>(AWaterActor::StaticClass(), WaterTransform, Params);
+        if (bAbortRequested || !IsValid(OwnerActor) || !WeakWorld.IsValid())
+        {
+            if (IsValid(WaterActor)) WaterActor->Destroy();
+            return;
+        }
     }
-    if (IsValid(WaterActor))
+    if (IsValid(WaterActor) && !WaterActor->IsActorBeingDestroyed())
     {
         if (bRenderOnly)
         {
             WaterActor->SetActorEnableCollision(false);
         }
+        if (bAbortRequested || !IsValid(OwnerActor))
+        {
+            if (IsValid(WaterActor)) WaterActor->Destroy();
+            return;
+        }
+        // IsValid alone does not reject actors inside their synchronous Destroy path.
+        if (!IsValid(WaterActor) || WaterActor->IsActorBeingDestroyed()) return;
         WaterActorMap.Emplace(Name, WaterActor);
         LoadedWaterNodes.Emplace(Name);
     }
 }
 
-void UWorldSceneStreamAction::ProcessUnloadWaterNode(const FName& Name)
+void UWorldSceneStreamAction::ProcessUnloadWaterNode(const FName Name)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::ProcessUnloadWaterNode")))
     {
         return;
     }
 
-    if (TObjectPtr<AWaterActor>* WaterPtr = WaterActorMap.Find(Name))
-    {
-        if (IsValid(WaterPtr->Get()))
-        {
-            WaterPtr->Get()->Destroy();
-        }
-    }
-
+    // Detach bookkeeping before Destroy: its callbacks may request the same unload
+    // recursively, or cancel the action and move the remaining water state to its owner.
+    const TWeakObjectPtr<AWaterActor> Water = WaterActorMap.FindRef(Name).Get();
     WaterActorMap.Remove(Name);
     LoadedWaterNodes.Remove(Name);
+    if (AWaterActor* LiveWater = Water.Get()) LiveWater->Destroy();
 }
 
-bool UWorldSceneStreamAction::ProcessLoadNode(const FName &Name)
+bool UWorldSceneStreamAction::ProcessLoadNode(const FName Name)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::ProcessLoadNode")))
     {
@@ -1275,7 +1364,7 @@ bool UWorldSceneStreamAction::IsWaterWithinCurrentRenderRange(const FWaterStream
     return false;
 }
 
-void UWorldSceneStreamAction::ProcessUnloadNode(const FName &Name)
+void UWorldSceneStreamAction::ProcessUnloadNode(const FName Name)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::ProcessUnloadNode")))
     {
@@ -1291,22 +1380,29 @@ void UWorldSceneStreamAction::ProcessUnloadNode(const FName &Name)
     if (!Info)
         return;
 
+    const FName MeshName = Info->MeshName;
+    const FTransform NodeTransform = Info->Transform;
     if (!MeshActor->RemoveNodeInstance(Name))
     {
-        FailGroup(TEXT("RemoveInstance"), TEXT("Instance removal was rejected; existing colliders were retained"), Name, Info->MeshName);
+        if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return;
+        FailGroup(TEXT("RemoveInstance"), TEXT("Instance removal was rejected; existing colliders were retained"), Name, MeshName);
         return;
     }
+    if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return;
     DestroyStreamComponents(Name);
+    // Destruction/overlap callbacks may free NodeMap and MeshMap or destroy the owner.
+    // Reacquire map rows only after validating the action; never reuse Info here.
+    if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return;
     if (bRenderOnly)
     {
         return;
     }
 
-    if (const FModelMeshData *Mesh = MeshMap.Find(Info->MeshName))
+    if (const FModelMeshData *Mesh = MeshMap.Find(MeshName))
     {
         const bool bHasBlockingCollision = Mesh->Data.bComplexCollision || Mesh->Data.bSimpleCollision || !Mesh->Data.Colliders.IsEmpty();
         if (!bHasBlockingCollision) return;
-        const FTransform WorldTransform = Info->Transform * OwnerActor->GetActorTransform();
+        const FTransform WorldTransform = NodeTransform * OwnerActor->GetActorTransform();
         const FVector LocalHalfExtent = (Mesh->Size * 0.5f).GetAbs();
         const FBox WorldBounds = FBox(-LocalHalfExtent, LocalHalfExtent).TransformBy(WorldTransform);
         if (WorldBounds.GetSize().GetMax() < 200.0) return;
@@ -1328,6 +1424,7 @@ void UWorldSceneStreamAction::SetStaticMesh(UStaticMesh *StaticMesh)
         return;
     }
 
+    const TStrongObjectPtr<UWorldSceneStreamAction> ActionPin(this);
     bStaticMeshLoadInFlight = false;
     ON_SCOPE_EXIT
     {
@@ -1384,10 +1481,10 @@ void UWorldSceneStreamAction::SetStaticMesh(UStaticMesh *StaticMesh)
         UE_LOG(LogTemp, Warning, TEXT("Recovered streamed mesh using one LOD. Group=%s Mesh=%s Index=%d"),
             *GroupName.ToString(), *CurrentLoadingMesh.ToString(), MeshLoadRecovery.GetMeshIndex(0));
 
-    const FModelMeshData* ModelMeshData = MeshMap.Find(CurrentLoadingMesh);
-
     // Every instance in this group receives the same mesh object created from its streamed bundle.
     UInstancedStaticMeshComponent* ISMC = MeshActor->AssignStaticMesh(StaticMesh);
+    if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return;
+    const FModelMeshData* ModelMeshData = MeshMap.Find(CurrentLoadingMesh);
     if (IsValid(ISMC))
     {
         ISMC->SetRenderCustomDepth(true);
@@ -1401,6 +1498,7 @@ void UWorldSceneStreamAction::SetStaticMesh(UStaticMesh *StaticMesh)
         ISMC,
         ModelMeshData ? &ModelMeshData->Data : nullptr,
         bRenderOnly);
+    if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return;
 
     if (IsValid(ISMC))
     {
@@ -1428,7 +1526,7 @@ FORCEINLINE float CalculateLODScreenSize(int32 i, int32 N, bool bLastIsImpostor 
     return FMath::Max(0.015f, FMath::Pow(0.35f, static_cast<float>(i)));
 }
 
-void UWorldSceneStreamAction::LoadStaticMeshAsync(const FName &MeshName)
+void UWorldSceneStreamAction::LoadStaticMeshAsync(const FName MeshName)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::LoadStaticMeshAsync")))
     {
@@ -1596,7 +1694,7 @@ void UWorldSceneStreamAction::LoadStaticMeshAsync(const FName &MeshName)
         MeshSourceAsset->LoadStaticMeshLODsAsync(RequestedIndices, Callback, RequestedConfig);
 }
 
-void UWorldSceneStreamAction::AddTransform(const FName &Name)
+void UWorldSceneStreamAction::AddTransform(const FName Name)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::AddTransform")))
     {
@@ -1618,17 +1716,21 @@ void UWorldSceneStreamAction::AddTransform(const FName &Name)
 
     if (FModelNodeData *NodeInfo = NodeMap.Find(Name))
     {
-        if (NodeInfo->Transform.ContainsNaN() || NodeInfo->MeshName.IsNone()
-            || !MeshActor->AddNodeInstance(Name, NodeInfo->Transform))
+        const FModelNodeData Node = *NodeInfo;
+        const bool bAdded = !Node.Transform.ContainsNaN() && !Node.MeshName.IsNone()
+            && MeshActor->AddNodeInstance(Name, Node.Transform);
+        if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return;
+        if (!bAdded)
         {
-            FailGroup(TEXT("AddInstance"), TEXT("Instance transform, mesh, or node placement was rejected"), Name, NodeInfo->MeshName);
+            FailGroup(TEXT("AddInstance"), TEXT("Instance transform, mesh, or node placement was rejected"), Name, Node.MeshName);
             ResetLoadState();
             return;
         }
-        if (const FModelMeshData *MeshData = MeshMap.Find(NodeInfo->MeshName))
+        if (const FModelMeshData *MeshData = MeshMap.Find(Node.MeshName))
         {
-            SpawnStreamComponents(Name, *NodeInfo, MeshData->Data);
+            SpawnStreamComponents(Name, Node, MeshData->Data);
         }
+        if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor)) return;
 
         if (UWorld* World = OwnerActor->GetWorld())
         {
@@ -1639,26 +1741,53 @@ void UWorldSceneStreamAction::AddTransform(const FName &Name)
     ResetLoadState();
 }
 
-void UWorldSceneStreamAction::SpawnStreamComponents(const FName &NodeName, const FModelNodeData &NodeInfo, const FMeshData &Data)
+void UWorldSceneStreamAction::SpawnStreamComponents(const FName NodeName, const FModelNodeData &NodeInfo, const FMeshData &Data)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::SpawnStreamComponents")))
     {
         return;
     }
 
-    if (!IsValid(MeshActor) || MeshActor->HasDynamicComponents(NodeName))
+    if (bAbortRequested || !IsValid(OwnerActor) || !IsValid(MeshActor) || MeshActor->HasDynamicComponents(NodeName))
     {
         return;
     }
 
-    FComponentGroup Group;
-    UWorld *World = MeshActor->GetWorld();
-    if (!World)
-        return;
-
-    if (!bRenderOnly && Data.bSimpleCollision)
+    if (!IsValid(MeshActor->GetWorld())) return;
+    // Registration can invoke overlap/lifecycle callbacks that cancel the action. Copy
+    // only the attachment payload that survives those callbacks; never iterate mesh-map
+    // storage while user code can clear it. Models with no attachments allocate nothing.
+    const FTransform NodeTransform = NodeInfo.Transform;
+    const TArray<FModelCollider> Colliders = !bRenderOnly && Data.bSimpleCollision
+        ? Data.Colliders : TArray<FModelCollider>();
+    const TArray<FLightData> Lights = Data.Lights;
+    if (Colliders.IsEmpty() && Lights.IsEmpty()) return;
+    const TWeakObjectPtr<AInstancedMeshActor> ComponentOwner = MeshActor.Get();
+    const auto IsCurrent = [&]()
     {
-        for (const FModelCollider &ColliderData : Data.Colliders)
+        return !bAbortRequested && IsValid(OwnerActor) && ComponentOwner.IsValid()
+            && MeshActor.Get() == ComponentOwner.Get() && !ComponentOwner->IsActorBeingDestroyed();
+    };
+    FComponentGroup Group;
+    TArray<TStrongObjectPtr<UActorComponent>, TInlineAllocator<8>> ComponentPins;
+    ComponentPins.Reserve(Colliders.Num() + Lights.Num());
+    bool bStoredComponents = false;
+    ON_SCOPE_EXIT
+    {
+        // Partially registered components must not outlive a cancelled stream pass.
+        // Pins keep each component valid even if a callback explicitly requests GC.
+        if (!bStoredComponents)
+            for (const TStrongObjectPtr<UActorComponent>& Pin : ComponentPins)
+                if (IsValid(Pin.Get()))
+                {
+                    if (AInstancedMeshActor* Owner = ComponentOwner.Get()) Owner->RemoveInstanceComponent(Pin.Get());
+                    Pin->DestroyComponent();
+                }
+    };
+
+    if (!Colliders.IsEmpty())
+    {
+        for (const FModelCollider &ColliderData : Colliders)
         {
             if (ColliderData.Collider == EColliderType::None)
             {
@@ -1666,10 +1795,10 @@ void UWorldSceneStreamAction::SpawnStreamComponents(const FName &NodeName, const
             }
 
             UShapeComponent *NewShape = nullptr;
-            FTransform ComponentLocalTransform = NodeInfo.Transform;
+            FTransform ComponentLocalTransform = NodeTransform;
             // Collider centers in model JSON are expressed in the mesh node's local space.
             // Apply the offset through the node transform so rotation/scale remain consistent.
-            ComponentLocalTransform.SetLocation(NodeInfo.Transform.TransformPosition(ColliderData.Center));
+            ComponentLocalTransform.SetLocation(NodeTransform.TransformPosition(ColliderData.Center));
             // Chaos capsule/sphere/box shapes require non-negative scale; mirrored nodes are symmetric around their local center.
             const FVector AbsScale = ComponentLocalTransform.GetScale3D().GetAbs();
             ComponentLocalTransform.SetScale3D(FVector(
@@ -1715,6 +1844,7 @@ void UWorldSceneStreamAction::SpawnStreamComponents(const FName &NodeName, const
 
             if (NewShape)
             {
+                ComponentPins.Emplace(NewShape);
                 MeshActor->AddInstanceComponent(NewShape);
                 NewShape->SetMobility(EComponentMobility::Movable);
                 NewShape->SetupAttachment(MeshActor->GetRootComponent());
@@ -1728,17 +1858,18 @@ void UWorldSceneStreamAction::SpawnStreamComponents(const FName &NodeName, const
                     if (UPhysicalMaterial* Physical = Surfaces->GetSimplePhysicalMaterial(MeshActor->GetMeshComponent()))
                         NewShape->SetPhysMaterialOverride(Physical);
                 NewShape->RegisterComponent();
+                if (!IsCurrent() || !IsValid(NewShape)) return;
                 NewShape->UpdateBounds();
                 Group.Colliders.Add(NewShape);
             }
         }
     }
 
-    for (const FLightData &LightData : Data.Lights)
+    for (const FLightData &LightData : Lights)
     {
         if (LightData.Location.ContainsNaN() || LightData.Rotation.ContainsNaN()) continue;
-        const FVector LightLocalLocation = NodeInfo.Transform.TransformPosition(LightData.Location);
-        const FRotator LightLocalRotation = (NodeInfo.Transform.GetRotation() * LightData.Rotation.Quaternion()).Rotator();
+        const FVector LightLocalLocation = NodeTransform.TransformPosition(LightData.Location);
+        const FRotator LightLocalRotation = (NodeTransform.GetRotation() * LightData.Rotation.Quaternion()).Rotator();
         ULocalLightComponent* SpawnedLight = nullptr;
         if (LightData.Type == ELightType::Spot)
         {
@@ -1787,6 +1918,7 @@ void UWorldSceneStreamAction::SpawnStreamComponents(const FName &NodeName, const
         }
         if (SpawnedLight)
         {
+            ComponentPins.Emplace(SpawnedLight);
             MeshActor->AddInstanceComponent(SpawnedLight);
             SpawnedLight->AttachToComponent(MeshActor->GetRootComponent(), FAttachmentTransformRules::KeepRelativeTransform);
             SpawnedLight->SetRelativeLocation(LightLocalLocation);
@@ -1796,17 +1928,20 @@ void UWorldSceneStreamAction::SpawnStreamComponents(const FName &NodeName, const
             SpawnedLight->SetIntensityUnits(LightData.Unit);
             SpawnedLight->SetIntensity(LightData.Intensity);
             SpawnedLight->RegisterComponent();
+            if (!IsCurrent() || !IsValid(SpawnedLight)) return;
             Group.Lights.Add(SpawnedLight);
         }
     }
 
     if (Group.Colliders.Num() > 0 || Group.Lights.Num() > 0)
     {
+        if (!IsCurrent()) return;
         MeshActor->StoreDynamicComponents(NodeName, MoveTemp(Group));
+        bStoredComponents = true;
     }
 }
 
-void UWorldSceneStreamAction::DestroyStreamComponents(const FName &NodeName)
+void UWorldSceneStreamAction::DestroyStreamComponents(const FName NodeName)
 {
     if (!EnsureStreamActionGameThread(TEXT("UWorldSceneStreamAction::DestroyStreamComponents")))
     {
@@ -1888,7 +2023,6 @@ void UWorldSceneStreamAction::BroadcastProgress()
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
-#include "UObject/StrongObjectPtr.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FV3DSceneActionLifetimeTest,
     "V3DSimulator.Streaming.Memory.SceneActionLifetime",
@@ -2099,6 +2233,74 @@ bool FV3DSceneMeshFallbackTest::RunTest(const FString&)
     TestFalse(TEXT("Cancellation removes the scheduled fallback"), World->GetTimerManager().TimerExists(RetryTimer));
     TestTrue(TEXT("Cancelled fallback releases its action state"),
         Cancelled->IsFinished() && !Cancelled->bRetryMeshLoadPending && !Cancelled->MeshLoadRecovery.IsInitialized());
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FV3DSceneWaterReentrancyTest,
+    "V3DSimulator.Streaming.Memory.WaterSpawnCancellation",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FV3DSceneWaterReentrancyTest::RunTest(const FString&)
+{
+    const auto Values = UWorld::InitializationValues().AllowAudioPlayback(false)
+        .CreatePhysicsScene(false).CreateNavigation(false).CreateAISystem(false).ShouldSimulatePhysics(false);
+    UWorld* World = UWorld::CreateWorld(EWorldType::Game, false, NAME_None,
+        nullptr, true, ERHIFeatureLevel::Num, &Values);
+    if (!TestNotNull(TEXT("Water cancellation world"), World)) return false;
+    ON_SCOPE_EXIT { World->DestroyWorld(false); };
+    AStaticActor* Scene = World->SpawnActor<AStaticActor>();
+    if (!TestNotNull(TEXT("Water cancellation owner"), Scene)) return false;
+    TStrongObjectPtr<UWorldSceneStreamAction> Action(NewObject<UWorldSceneStreamAction>());
+    Action->OwnerActor = Scene;
+    Action->bWaterGroup = true;
+    Action->TotalOperationCount = 1;
+    Action->CurrentRenderObservers.Add(FVector::ZeroVector);
+    FWaterStreamNodeData WaterData;
+    WaterData.Transform = FTransform::Identity;
+    WaterData.StreamRadius = 100.0;
+    Action->WaterNodeMap.Add(TEXT("CancelDuringSpawn"), WaterData);
+    Action->PendingLoadWaterNodes.Add(TEXT("CancelDuringSpawn"));
+    TStrongObjectPtr<AWaterActor> SpawnedWater;
+    const FDelegateHandle SpawnHandle = World->AddOnActorSpawnedHandler(
+        FOnActorSpawned::FDelegate::CreateLambda([&](AActor* Actor)
+        {
+            if (AWaterActor* Water = Cast<AWaterActor>(Actor))
+            {
+                SpawnedWater.Reset(Water);
+                // This frees both the caller's node-name storage and the transform row
+                // while SpawnActor is still on the stack: a genuine reentrancy boundary.
+                Action->CancelAndRelease();
+            }
+        }));
+    Action->ProcessLoadWaterNode(Action->PendingLoadWaterNodes[0]);
+    World->RemoveOnActorSpawnedHandler(SpawnHandle);
+    TestTrue(TEXT("Spawn callback cancelled the action"), Action->IsFinished());
+    TestNotNull(TEXT("Spawn callback was reached"), SpawnedWater.Get());
+    TestTrue(TEXT("Cancelled spawn cannot orphan its new water actor"),
+        SpawnedWater.Get() && SpawnedWater->IsActorBeingDestroyed());
+    TestTrue(TEXT("Cancelled action cannot reacquire water state"),
+        Action->WaterActorMap.IsEmpty() && Action->LoadedWaterNodes.IsEmpty());
+
+    TStrongObjectPtr<UWorldSceneStreamAction> DestroyedSpawn(NewObject<UWorldSceneStreamAction>());
+    DestroyedSpawn->OwnerActor = Scene;
+    DestroyedSpawn->bWaterGroup = true;
+    DestroyedSpawn->CurrentRenderObservers.Add(FVector::ZeroVector);
+    DestroyedSpawn->WaterNodeMap.Add(TEXT("DestroyedDuringSpawn"), WaterData);
+    bool bDestroyedFromSpawnCallback = false;
+    const FDelegateHandle DestroyHandle = World->AddOnActorSpawnedHandler(
+        FOnActorSpawned::FDelegate::CreateLambda([&](AActor* Actor)
+        {
+            if (AWaterActor* Water = Cast<AWaterActor>(Actor))
+            {
+                bDestroyedFromSpawnCallback = true;
+                Water->Destroy();
+            }
+        }));
+    DestroyedSpawn->ProcessLoadWaterNode(TEXT("DestroyedDuringSpawn"));
+    World->RemoveOnActorSpawnedHandler(DestroyHandle);
+    TestTrue(TEXT("Water was destroyed inside its spawn callback"), bDestroyedFromSpawnCallback);
+    TestTrue(TEXT("A destroying actor cannot become resident water"),
+        DestroyedSpawn->WaterActorMap.IsEmpty() && DestroyedSpawn->LoadedWaterNodes.IsEmpty());
+    DestroyedSpawn->CancelAndRelease();
     return true;
 }
 

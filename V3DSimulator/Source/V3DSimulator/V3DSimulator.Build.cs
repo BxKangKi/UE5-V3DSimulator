@@ -43,6 +43,7 @@ public class V3DSimulator : ModuleRules
                 "RenderCore", // Shipping-safe PSO readiness diagnostics.
                 "ProceduralMeshComponent",
                 "PhysicsCore",
+                "Chaos",
                 // Optional glTFRuntime format extensions are discovered at runtime; their modules
                 // are not hard dependencies, so an uninstalled importer cannot break the build.
                 "Projects",

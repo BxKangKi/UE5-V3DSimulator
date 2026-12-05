@@ -29,6 +29,12 @@ bool FV3DRuntimeMaterialReadinessTest::RunTest(const FString&)
     Soft.Resolve(Resolved, Failures, false);
     TestTrue(TEXT("Two-sided Masked parent retained"), Resolved.MI_OpaqueTwoSided == Parent.Get());
     TestTrue(TEXT("Two-sided slot resolves without warnings"), Failures.IsEmpty());
+    Soft.ReservedMaterials.Add(TEXT("missing"), TSoftObjectPtr<UMaterialInterface>(
+        FSoftObjectPath(TEXT("/Game/AutomationMissing/Reserved.Reserved"))));
+    Soft.Resolve(Resolved, Failures, false);
+    TestEqual(TEXT("Missing reserved parent is reported without synchronous LoadPackage"), Failures.Num(), 1);
+    TestNull(TEXT("Missing reserved material remains null for the normal fallback path"),
+        Resolved.ReservedMaterials.FindChecked(TEXT("missing")).Get());
     return true;
 }
 #endif

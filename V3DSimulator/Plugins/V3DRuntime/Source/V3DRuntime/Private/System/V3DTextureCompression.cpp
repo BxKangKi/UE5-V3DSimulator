@@ -1,5 +1,6 @@
 // Copyright © 2026 BxKangKi. Licensed under the MIT License.
 #include "System/V3DTextureCompression.h"
+#include "System/V3DTextureByteLayout.h"
 #include "Async/ParallelFor.h"
 #include "PixelFormat.h"
 
@@ -463,6 +464,10 @@ namespace V3DTextureCompressionPrivate
         {
             return false;
         }
+        if (Texture.Mips[0].SizeX != Texture.SizeX || Texture.Mips[0].SizeY != Texture.SizeY)
+        {
+            return false;
+        }
         for (const FGWorldBakedTextureMip& Mip : Texture.Mips)
         {
             if (Mip.SizeX <= 0 || Mip.SizeY <= 0 || Mip.SizeZ != Texture.NumLayers)
@@ -473,8 +478,11 @@ namespace V3DTextureCompressionPrivate
             {
                 return false;
             }
-            const int64 ExpectedUncompressed = static_cast<int64>(Mip.SizeX) * Mip.SizeY * Mip.SizeZ * 4;
-            if (Mip.Bytes.Num() != ExpectedUncompressed)
+            V3DTextureByteLayout::FLayout Layout;
+            // Use the larger BC3 block here; alpha detection happens only after all mip bounds
+            // are known valid. A rejected texture remains entirely untouched.
+            if (!V3DTextureByteLayout::TryMake(Mip.SizeX, Mip.SizeY, Mip.SizeZ, 16, Layout)
+                || Mip.Bytes.Num() != Layout.RGBABytes)
             {
                 return false;
             }
@@ -521,20 +529,25 @@ namespace V3DTextureCompressionPrivate
             const int32 W = Mip.SizeX;
             const int32 H = Mip.SizeY;
             const int32 Layers = Mip.SizeZ;
-            const int32 BlocksX = (W + 3) / 4;
-            const int32 BlocksY = (H + 3) / 4;
-            const int64 LayerSrcBytes = static_cast<int64>(W) * H * 4;
-            const int64 LayerDstBytes = static_cast<int64>(BlocksX) * BlocksY * BlockBytes;
+            V3DTextureByteLayout::FLayout Layout;
+            // The complete texture was checked before any mutation. This recomputation is pure
+            // integer arithmetic and keeps every allocation/offset tied to the same layout.
+            const bool bValidLayout = V3DTextureByteLayout::TryMake(W, H, Layers, BlockBytes, Layout);
+            check(bValidLayout);
+            const int32 BlocksX = Layout.BlocksX;
+            const int32 BlocksY = Layout.BlocksY;
+            const int64 LayerSrcBytes = Layout.LayerRGBABytes;
+            const int64 LayerDstBytes = Layout.LayerBlockBytes;
 
             TArray<uint8> CompressedBC;
-            CompressedBC.SetNumUninitialized(static_cast<int32>(LayerDstBytes * Layers));
+            CompressedBC.SetNumUninitialized(Layout.BlockBytes);
             TArray<uint8> CompressedETC2;
-            CompressedETC2.SetNumUninitialized(static_cast<int32>(LayerDstBytes * Layers));
+            CompressedETC2.SetNumUninitialized(Layout.BlockBytes);
 
             const uint8* SrcAll = Mip.Bytes.GetData();
             uint8* DstBCAll = CompressedBC.GetData();
             uint8* DstETC2All = CompressedETC2.GetData();
-            const int32 TotalBlockRows = Layers * BlocksY;
+            const int32 TotalBlockRows = Layout.BlockRows;
 
             ParallelFor(TotalBlockRows, [&](const int32 RowIndex)
             {
@@ -584,7 +597,8 @@ namespace V3DTextureCompressionPrivate
                         EncodeETC2RGBBlock(BlockRGBA, DstETC2Block);
                     }
                 }
-            });
+            }, static_cast<int64>(TotalBlockRows) * BlocksX < 64
+                ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
 
             Mip.Bytes = MoveTemp(CompressedBC);
             AltMip.SizeX = W;
@@ -602,187 +616,14 @@ void V3DTextureCompression::CompressModelTextures(FGWorldBakedModel& Model)
 {
     using namespace V3DTextureCompressionPrivate;
 
-    struct FPreparedTexture
+    // Finish one texture/mip before allocating the next destination. The previous all-model
+    // job list held every RGBA source plus BOTH complete compressed models at once, and retained
+    // a pointer-bearing task record for every block-row batch. Large imports could run out of
+    // memory even when the final compressed model fit. Compression inside each mip still uses
+    // ParallelFor; tasks join before its source buffer is released, so no job can outlive bytes.
+    for (FGWorldBakedTexture& Texture : Model.Textures)
     {
-        int32 TextureIndex = INDEX_NONE;
-        bool bBGRA = false;
-        bool bHasAlpha = false;
-        int32 PrimaryFormat = 0;
-        int32 AltFormat = 0;
-        TArray<TArray<uint8>> BCOutputs;
-        TArray<FGWorldBakedTextureMip> AltOutputs;
-    };
-
-    TArray<FPreparedTexture> Prepared;
-    Prepared.Reserve(Model.Textures.Num());
-
-    // Step 1: Identify eligible textures and detect alpha in parallel across textures.
-    TArray<int32> EligibleIndices;
-    EligibleIndices.Reserve(Model.Textures.Num());
-    for (int32 TexIdx = 0; TexIdx < Model.Textures.Num(); ++TexIdx)
-    {
-        if (CanBlockCompressTexture(Model.Textures[TexIdx]))
-        {
-            EligibleIndices.Add(TexIdx);
-        }
-    }
-    if (EligibleIndices.IsEmpty())
-    {
-        return;
-    }
-
-    Prepared.SetNum(EligibleIndices.Num());
-    ParallelFor(EligibleIndices.Num(), [&](const int32 ItemIdx)
-    {
-        const int32 TexIdx = EligibleIndices[ItemIdx];
-        const FGWorldBakedTexture& Texture = Model.Textures[TexIdx];
-        FPreparedTexture& P = Prepared[ItemIdx];
-        P.TextureIndex = TexIdx;
-        P.bBGRA = (Texture.PixelFormat == PF_B8G8R8A8);
-        P.bHasAlpha = DetectTextureHasAlpha(Texture);
-        P.PrimaryFormat = P.bHasAlpha ? static_cast<int32>(PF_DXT5) : static_cast<int32>(PF_DXT1);
-        P.AltFormat = P.bHasAlpha ? static_cast<int32>(PF_ETC2_RGBA) : static_cast<int32>(PF_ETC2_RGB);
-    });
-
-    // Step 2: Allocate destination mip buffers and flatten all (texture, mip, layer, block-row) slices
-    // into a single lock-free work queue so every CPU core stays 100% saturated across small & large textures alike.
-    struct FBlockRowBatchJob
-    {
-        const uint8* SrcLayer = nullptr;
-        uint8* DstBCRow = nullptr;
-        uint8* DstETC2Row = nullptr;
-        int32 W = 0;
-        int32 H = 0;
-        int32 BlocksX = 0;
-        int32 StartBY = 0;
-        int32 EndBY = 0;
-        int32 BlockBytes = 8;
-        bool bBGRA = false;
-        bool bHasAlpha = false;
-    };
-
-    TArray<FBlockRowBatchJob> Jobs;
-    for (FPreparedTexture& P : Prepared)
-    {
-        const FGWorldBakedTexture& Texture = Model.Textures[P.TextureIndex];
-        const int32 BlockBytes = P.bHasAlpha ? 16 : 8;
-        const int32 NumMips = Texture.Mips.Num();
-        P.BCOutputs.SetNum(NumMips);
-        P.AltOutputs.SetNum(NumMips);
-
-        for (int32 MipIdx = 0; MipIdx < NumMips; ++MipIdx)
-        {
-            const FGWorldBakedTextureMip& Mip = Texture.Mips[MipIdx];
-            const int32 W = Mip.SizeX;
-            const int32 H = Mip.SizeY;
-            const int32 Layers = Mip.SizeZ;
-            const int32 BlocksX = (W + 3) / 4;
-            const int32 BlocksY = (H + 3) / 4;
-            const int64 LayerSrcBytes = static_cast<int64>(W) * H * 4;
-            const int64 LayerDstBytes = static_cast<int64>(BlocksX) * BlocksY * BlockBytes;
-
-            P.BCOutputs[MipIdx].SetNumUninitialized(static_cast<int32>(LayerDstBytes * Layers));
-            FGWorldBakedTextureMip& AltMip = P.AltOutputs[MipIdx];
-            AltMip.SizeX = W;
-            AltMip.SizeY = H;
-            AltMip.SizeZ = Layers;
-            AltMip.Bytes.SetNumUninitialized(static_cast<int32>(LayerDstBytes * Layers));
-
-            const uint8* SrcAll = Mip.Bytes.GetData();
-            uint8* DstBCAll = P.BCOutputs[MipIdx].GetData();
-            uint8* DstETC2All = AltMip.Bytes.GetData();
-
-            const int32 RowsPerBatch = FMath::Max(1, 256 / FMath::Max(1, BlocksX));
-            for (int32 Layer = 0; Layer < Layers; ++Layer)
-            {
-                const uint8* SrcLayer = SrcAll + static_cast<int64>(Layer) * LayerSrcBytes;
-                uint8* DstBCLayer = DstBCAll + static_cast<int64>(Layer) * LayerDstBytes;
-                uint8* DstETC2Layer = DstETC2All + static_cast<int64>(Layer) * LayerDstBytes;
-
-                for (int32 BY = 0; BY < BlocksY; BY += RowsPerBatch)
-                {
-                    FBlockRowBatchJob Job;
-                    Job.SrcLayer = SrcLayer;
-                    Job.DstBCRow = DstBCLayer + static_cast<int64>(BY) * BlocksX * BlockBytes;
-                    Job.DstETC2Row = DstETC2Layer + static_cast<int64>(BY) * BlocksX * BlockBytes;
-                    Job.W = W;
-                    Job.H = H;
-                    Job.BlocksX = BlocksX;
-                    Job.StartBY = BY;
-                    Job.EndBY = FMath::Min(BY + RowsPerBatch, BlocksY);
-                    Job.BlockBytes = BlockBytes;
-                    Job.bBGRA = P.bBGRA;
-                    Job.bHasAlpha = P.bHasAlpha;
-                    Jobs.Add(Job);
-                }
-            }
-        }
-    }
-
-    // Step 3: Encode all BC1/BC3 + ETC2 blocks across all textures & mips in parallel.
-    ParallelFor(Jobs.Num(), [&](const int32 JobIdx)
-    {
-        const FBlockRowBatchJob& Job = Jobs[JobIdx];
-        uint8 BlockRGBA[64];
-        const int64 RowStrideBytes = static_cast<int64>(Job.BlocksX) * Job.BlockBytes;
-
-        for (int32 BY = Job.StartBY; BY < Job.EndBY; ++BY)
-        {
-            const int32 LocalRow = BY - Job.StartBY;
-            uint8* DstBCRow = Job.DstBCRow + static_cast<int64>(LocalRow) * RowStrideBytes;
-            uint8* DstETC2Row = Job.DstETC2Row + static_cast<int64>(LocalRow) * RowStrideBytes;
-
-            for (int32 BX = 0; BX < Job.BlocksX; ++BX)
-            {
-                for (int32 PY = 0; PY < 4; ++PY)
-                {
-                    const int32 SY = FMath::Min(BY * 4 + PY, Job.H - 1);
-                    const uint8* SrcScan = Job.SrcLayer + static_cast<int64>(SY) * Job.W * 4;
-                    for (int32 PX = 0; PX < 4; ++PX)
-                    {
-                        const int32 SX = FMath::Min(BX * 4 + PX, Job.W - 1);
-                        const uint8* P = SrcScan + SX * 4;
-                        uint8* OutP = BlockRGBA + (PY * 4 + PX) * 4;
-                        if (Job.bBGRA)
-                        {
-                            OutP[0] = P[2]; OutP[1] = P[1]; OutP[2] = P[0]; OutP[3] = P[3];
-                        }
-                        else
-                        {
-                            OutP[0] = P[0]; OutP[1] = P[1]; OutP[2] = P[2]; OutP[3] = P[3];
-                        }
-                    }
-                }
-
-                uint8* DstBCBlock = DstBCRow + static_cast<int64>(BX) * Job.BlockBytes;
-                uint8* DstETC2Block = DstETC2Row + static_cast<int64>(BX) * Job.BlockBytes;
-                if (Job.bHasAlpha)
-                {
-                    EncodeBC3AlphaBlock(BlockRGBA, DstBCBlock);
-                    EncodeBCColorBlock(BlockRGBA, DstBCBlock + 8);
-                    EncodeEACAlphaBlock(BlockRGBA, DstETC2Block);
-                    EncodeETC2RGBBlock(BlockRGBA, DstETC2Block + 8);
-                }
-                else
-                {
-                    EncodeBCColorBlock(BlockRGBA, DstBCBlock);
-                    EncodeETC2RGBBlock(BlockRGBA, DstETC2Block);
-                }
-            }
-        }
-    });
-
-    // Step 4: Commit compressed buffers back to Model.Textures.
-    for (FPreparedTexture& P : Prepared)
-    {
-        FGWorldBakedTexture& Texture = Model.Textures[P.TextureIndex];
-        for (int32 MipIdx = 0; MipIdx < Texture.Mips.Num(); ++MipIdx)
-        {
-            Texture.Mips[MipIdx].Bytes = MoveTemp(P.BCOutputs[MipIdx]);
-        }
-        Texture.AltMips = MoveTemp(P.AltOutputs);
-        Texture.PixelFormat = P.PrimaryFormat;
-        Texture.AltPixelFormat = P.AltFormat;
+        CompressSingleTexture(Texture);
     }
 }
 
@@ -796,28 +637,37 @@ bool V3DTextureCompression::DecompressToBGRA(FGWorldBakedTexture& Texture)
     const bool bIsBC1 = (Texture.PixelFormat == PF_DXT1);
     const int32 BlockBytes = bIsBC1 ? 8 : 16;
 
+    // Validate the whole chain before decoding the first mip. Returning false after replacing
+    // earlier mip bytes would leave RGBA payloads advertised as BC and corrupt a later upload.
+    if (Texture.Mips.IsEmpty() || Texture.Mips[0].SizeX != Texture.SizeX
+        || Texture.Mips[0].SizeY != Texture.SizeY) return false;
+    for (const FGWorldBakedTextureMip& Mip : Texture.Mips)
+    {
+        V3DTextureByteLayout::FLayout Layout;
+        if (Mip.SizeZ != Texture.NumLayers
+            || !V3DTextureByteLayout::TryMake(Mip.SizeX, Mip.SizeY, Mip.SizeZ, BlockBytes, Layout)
+            || Mip.Bytes.Num() != Layout.BlockBytes) return false;
+    }
+
     for (FGWorldBakedTextureMip& Mip : Texture.Mips)
     {
         const int32 W = Mip.SizeX;
         const int32 H = Mip.SizeY;
         const int32 Layers = Mip.SizeZ;
-        if (W <= 0 || H <= 0 || Layers <= 0) return false;
-
-        const int32 BlocksX = (W + 3) / 4;
-        const int32 BlocksY = (H + 3) / 4;
-        const int64 LayerSrcBytes = static_cast<int64>(BlocksX) * BlocksY * BlockBytes;
-        const int64 LayerDstBytes = static_cast<int64>(W) * H * 4;
-        if (Mip.Bytes.Num() != LayerSrcBytes * Layers)
-        {
-            return false;
-        }
+        V3DTextureByteLayout::FLayout Layout;
+        const bool bValidLayout = V3DTextureByteLayout::TryMake(W, H, Layers, BlockBytes, Layout);
+        check(bValidLayout);
+        const int32 BlocksX = Layout.BlocksX;
+        const int32 BlocksY = Layout.BlocksY;
+        const int64 LayerSrcBytes = Layout.LayerBlockBytes;
+        const int64 LayerDstBytes = Layout.LayerRGBABytes;
 
         TArray<uint8> Decoded;
-        Decoded.SetNumUninitialized(static_cast<int32>(LayerDstBytes * Layers));
+        Decoded.SetNumUninitialized(Layout.RGBABytes);
 
         const uint8* SrcAll = Mip.Bytes.GetData();
         uint8* DstAll = Decoded.GetData();
-        const int32 TotalBlockRows = Layers * BlocksY;
+        const int32 TotalBlockRows = Layout.BlockRows;
 
         ParallelFor(TotalBlockRows, [&](const int32 RowIndex)
         {
@@ -856,7 +706,8 @@ bool V3DTextureCompression::DecompressToBGRA(FGWorldBakedTexture& Texture)
                     }
                 }
             }
-        });
+        }, static_cast<int64>(TotalBlockRows) * BlocksX < 64
+            ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
 
         Mip.Bytes = MoveTemp(Decoded);
     }

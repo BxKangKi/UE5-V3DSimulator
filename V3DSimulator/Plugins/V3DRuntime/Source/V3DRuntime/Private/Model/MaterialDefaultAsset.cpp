@@ -7,9 +7,9 @@
 FV3DMaterialSoftAssetReferences::FV3DMaterialSoftAssetReferences()
 {
     ReservedMaterials.Add(TEXT("glass"),
-        TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/V3DGenerated/Materials/M_Glass.M_Glass"))));
+        TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/Resources/Materials/MI_Glass.MI_Glass"))));
     ReservedMaterials.Add(TEXT("tinted_glass"),
-        TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/V3DGenerated/Materials/M_TintedGlass.M_TintedGlass"))));
+        TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/Game/Resources/Materials/MI_Tinted_Glass.MI_Tinted_Glass"))));
 }
 
 const TCHAR* FV3DMaterialAssetReferences::SlotName(int32 Slot)
@@ -47,8 +47,10 @@ FString FV3DMaterialAssetReferences::NormalizeMaterialName(const FString& Name)
 }
 const TCHAR* FV3DMaterialAssetReferences::FallbackPath(bool bTwoSided)
 {
-    return bTwoSided ? TEXT("/Game/V3DGenerated/Materials/M_OpaqueTwoSided.M_OpaqueTwoSided")
-        : TEXT("/Game/V3DGenerated/Materials/M_Opaque.M_Opaque");
+    // These authored assets ship with the project. The former V3DGenerated paths had no
+    // producer, so even a correctly configured registry requested nonexistent packages.
+    return bTwoSided ? TEXT("/Game/Resources/Materials/V3D/MaterialInstances/MI_Opaque_TwoSided.MI_Opaque_TwoSided")
+        : TEXT("/Game/Resources/Materials/V3D/MaterialInstances/MI_Opaque.MI_Opaque");
 }
 UMaterialInterface* FV3DMaterialAssetReferences::LoadFallback(bool bTwoSided, bool bAllowSynchronousLoading)
 {
@@ -110,10 +112,8 @@ bool FV3DMaterialSoftAssetReferences::Resolve(FV3DMaterialAssetReferences& OutRe
         const FString Key = FV3DMaterialAssetReferences::NormalizeMaterialName(Name);
         if (Key.IsEmpty()) return;
         auto* Material = Load(Ref);
-        if (!Ref.IsNull() && !IsValid(Material))
-        {
-            Material = Ref.LoadSynchronous();
-        }
+        // Resolve(false) is used after async preload. Do not silently turn a missing reserved
+        // material into synchronous package I/O on the game thread; Load already applies policy.
         if (!FV3DMaterialAssetReferences::IsSupportedReservedParent(Material))
         {
             if (!Ref.IsNull()) OutFailures.Add(FString::Printf(TEXT("Reserved material '%s' -> %s: unavailable or unsupported; using Opaque (Masked)."), *Key, *Ref.ToSoftObjectPath().ToString()));

@@ -71,6 +71,8 @@ public:
 
     UFUNCTION(BlueprintPure, Category="World|Streaming")
     float GetLoadingStatus() const { return LoadingStatus; }
+    /** Game-thread startup diagnostic; reports final tree work separately from node progress. */
+    FString DescribeStreamingState() const;
 
     /** Readiness may complete with unavailable groups; expose that degraded state explicitly. */
     UFUNCTION(BlueprintPure, Category="World|Streaming")

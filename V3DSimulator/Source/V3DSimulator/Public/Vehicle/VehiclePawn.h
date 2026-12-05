@@ -10,6 +10,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Chaos/PhysicsObject.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "Simulator/ModelDefinitionTypes.h"
@@ -89,11 +90,11 @@ public:
         float SmoothedThrottleInput = 0.0f;
         float SmoothedSteeringInput = 0.0f;
         float ThrottleInputInterpSpeed = 5.0f;
-        float SteeringInputRiseRate = 2.4f;
-        float SteeringInputReturnRate = 14.0f;
+        float SteeringInputRiseRate = 4.0f;
+        float SteeringInputReturnRate = 11.0f;
         float SteeringInputSpeedDamping = 0.0f;
         float SteeringInputCurveExponent = 1.0f;
-        float SteeringSpeedForFullAssist = 4300.0f;
+        float SteeringSpeedForFullAssist = 2800.0f;
         FVector BodyForward = FVector::ForwardVector;
         FVector BodyVelocity = FVector::ZeroVector;
     };
@@ -105,10 +106,101 @@ public:
         bool bValid = false;
     };
 
+    struct FVehicleAsyncWheelSnapshot
+    {
+        FVector LocalOffset = FVector::ZeroVector;
+        FVector ImpactPoint = FVector::ZeroVector;
+        FVector ImpactNormal = FVector::UpVector;
+        FVector GroundVelocity = FVector::ZeroVector;
+        float WheelRadius = 38.0f;
+        float MinSpringLength = 12.0f;
+        float MaxSpringLength = 70.0f;
+        float TargetRideSpringLength = 42.0f;
+        float BumpStopStartLength = 24.0f;
+        float EffectiveSpringRate = 1.0f;
+        float EffectiveDamping = 1.0f;
+        float RequiredSupportForce = 0.0f;
+        float SuspensionForceLimit = 0.0f;
+        float SuspensionForceScale = 1.0f;
+        float SlopeSupportMultiplier = 1.0f;
+        float SuspensionStrength = 0.0f;
+        float SuspensionDamping = 0.0f;
+        float GroundContactGuardStrength = 0.0f;
+        float GroundContactGuardDamping = 0.0f;
+        float GroundContactGuardForceLimit = 0.0f;
+        float SteerAngleRad = 0.0f;
+        bool bHasContact = false;
+        bool bFront = false;
+        bool bRightSide = false;
+    };
+
+    struct FVehicleAsyncStepSnapshot
+    {
+        Chaos::FConstPhysicsObjectHandle PhysicsObject = nullptr;
+        TArray<FVehicleAsyncWheelSnapshot, TInlineAllocator<8>> Wheels;
+        FVector GravityUp = FVector::UpVector;
+        FVector BodyExtent = FVector(190.0f, 88.0f, 48.0f);
+        FVector TargetRoadUp = FVector::UpVector;
+        FVector ExtraWorldForce = FVector::ZeroVector;
+        FVector ExtraWorldTorque = FVector::ZeroVector;
+        float VehicleMassKg = 1000.0f;
+        float MassScale = 1.0f;
+        float Wheelbase = 240.0f;
+        float TrackWidth = 150.0f;
+        float MaxSpeedForward = 4200.0f;
+        float SmoothedThrottleInput = 0.0f;
+        float SmoothedSteeringInput = 0.0f;
+        float GearTorqueMultiplier = 1.0f;
+        float DrivenFrontTorqueShare = 0.5f;
+        float EngineForce = 0.0f;
+        float ReverseForce = 0.0f;
+        float BrakeForce = 0.0f;
+        float EngineBrakingForce = 0.0f;
+        float RollingResistance = 0.0f;
+        float TireLongitudinalFriction = 1.0f;
+        float TireLateralFriction = 1.0f;
+        float TireCorneringStiffness = 1.0f;
+        float LateralGrip = 1.0f;
+        float MaxLateralGripForce = 0.0f;
+        float TireSlipReferenceSpeed = 200.0f;
+        float TireLateralForceScale = 1.0f;
+        float FrontSteeringGripMultiplier = 1.0f;
+        float RearSteeringGripMultiplier = 1.0f;
+        float SpeedLateralGripScale = 1.0f;
+        float HighSpeedGripAlpha = 0.0f;
+        float HighSpeedSteeringAuthority = 1.0f;
+        float HighSpeedFrontGripBoost = 1.0f;
+        float SteeringLateralGripReserve = 0.0f;
+        float DriveForceCenterOfMassHeightBlend = 0.5f;
+        float LateralForceCenterOfMassHeightBlend = 0.5f;
+        float AntiRollBarStiffness = 0.0f;
+        float MaxAntiRollForce = 0.0f;
+        float GroundedPitchRollDampingTorque = 0.0f;
+        float MaxGroundedPitchRollDampingTorque = 0.0f;
+        float TerrainAttitudeTorqueStrength = 0.0f;
+        float TerrainAttitudeTorqueDamping = 0.0f;
+        float MaxTerrainAttitudeTorque = 0.0f;
+        float SteeringYawRateAssist = 0.0f;
+        float SteeringYawDamping = 0.0f;
+        float MaxSteeringAssistTorque = 0.0f;
+        float BaseSteeringAngleRad = 0.0f;
+        float LowSpeedSteeringYawAssistSpeed = 420.0f;
+        float HighSpeedYawAssistStartSpeed = 900.0f;
+        float HighSpeedYawAssistStrength = 0.0f;
+        float SteeringSpeedForFullAssist = 2800.0f;
+        float MaxAngularVelocityRadians = 4.0f;
+        float AirborneAngularDampingTorque = 0.0f;
+        float MaxAirborneAngularDampingTorque = 0.0f;
+        bool bStraightLineDrive = false;
+        bool bHasTargetRoadUp = false;
+        bool bValid = false;
+    };
+
     FVehicleParallelControlInput BuildParallelControlInput(float DeltaSeconds) const;
     static FVehicleParallelControlOutput CalculateParallelControlOutput(const FVehicleParallelControlInput& Input);
     void ApplyParallelControlOutput(const FVehicleParallelControlOutput& Output);
     void UpdateVehicleFromSubSystem(float DeltaSeconds);
+    bool BuildAsyncStepSnapshot(float DeltaSeconds, FVehicleAsyncStepSnapshot& OutSnapshot);
 
 protected:
     virtual void BeginPlay() override;
@@ -306,7 +398,7 @@ private:
     float SteeringTorque = 0.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="1.0", ClampMax="55.0"))
-    float MaxSteeringAngleDegrees = 28.0f;
+    float MaxSteeringAngleDegrees = 36.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
     float MinSteeringSpeedFactor = 0.30f;
@@ -315,21 +407,21 @@ private:
     float MaxSteeringSpeedFactor = 1.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="1.0"))
-    float SteeringSpeedForFullAssist = 4300.0f;
+    float SteeringSpeedForFullAssist = 2800.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
-    float SteeringYawRateAssist = 38000.0f;
+    float SteeringYawRateAssist = 55000.0f;
 
     // Adds anti-understeer yaw assistance only after the configured high-speed threshold.
     // It remains proportional to yaw-rate error and front-wheel contact, so it does not pivot the car in place.
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
-    float HighSpeedYawAssistStrength = 85000.0f;
+    float HighSpeedYawAssistStrength = 12000.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="100.0"))
     float HighSpeedYawAssistStartSpeed = 700.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
-    float SteeringYawDamping = 145000.0f;
+    float SteeringYawDamping = 95000.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0"))
     float MaxSteeringAssistTorque = 650000.0f;
@@ -444,7 +536,7 @@ private:
     float EngineBrakingForce = 120000.0f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="1.0", ClampMax="45.0"))
-    float HighSpeedSteeringAngleDegrees = 8.5f;
+    float HighSpeedSteeringAngleDegrees = 1.6f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Steering", meta=(ClampMin="0.0", ClampMax="1.0"))
     float AckermannStrength = 1.0f;
@@ -471,30 +563,30 @@ private:
     float MaxAngularVelocityRadians = 2.40f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.1"))
-    float ThrottleInputInterpSpeed = 5.2f;
+    float ThrottleInputInterpSpeed = 2.6f;
 
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.1"))
     float SteeringInputInterpSpeed = 14.0f;
 
     // Rate-limits steering input so keyboard/gamepad input does not snap the chassis into a yaw impulse.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.1"))
-    float SteeringInputRiseRate = 2.4f;
+    float SteeringInputRiseRate = 4.0f;
 
     // Steering returns to center slightly faster than it moves toward full lock.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.1"))
-    float SteeringInputReturnRate = 14.0f;
+    float SteeringInputReturnRate = 11.0f;
 
     // High speed reduces steering input rate, matching the slower hand-wheel motion of a real car.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="0.0", ClampMax="1.0"))
-    float SteeringInputSpeedDamping = 0.35f;
+    float SteeringInputSpeedDamping = 0.65f;
 
     // Curves low analog values for softer initial turn-in while still allowing full lock.
     UPROPERTY(EditAnywhere, Category="Vehicle|Input", meta=(ClampMin="1.0", ClampMax="3.0"))
-    float SteeringInputCurveExponent = 1.65f;
+    float SteeringInputCurveExponent = 1.25f;
 
-    // Vehicle control is integrated in small deterministic steps. Every force/torque is applied as
-    // Force * StepDelta impulse, so one second of input produces the same total impulse in normal
-    // Tick and in Chaos async physics tick.
+    // Legacy serialized tuning fields retained for asset compatibility. Rigid-body substeps are
+    // now owned by Chaos; the game-thread controller evaluates once and submits continuous forces.
+    // These values no longer create repeated passes over an unchanged game-thread body pose.
     UPROPERTY(EditAnywhere, Category="Vehicle|Stability", meta=(ClampMin="0.004", ClampMax="0.05"))
     float MaxVehiclePhysicsSubstepSeconds = 0.0083333f;
 
@@ -539,8 +631,8 @@ private:
     UPROPERTY(EditAnywhere, Category="Vehicle|Suspension", meta=(ClampMin="0.0"))
     float MaxStepBodyFollowAssistForce = 360000.0f;
 
-    // Force smoothing must be independent from long game-thread frames. This keeps the
-    // suspension/tire controller stable at low FPS and with async Chaos physics.
+    // Bounds visual/tire smoothing changes during a hitch. The suspension derivative uses the
+    // actual sample interval; continuous Chaos forces must never be multiplied by this value.
     UPROPERTY(EditAnywhere, Category="Vehicle|Stability", meta=(ClampMin="0.004", ClampMax="0.05"))
     float MaxWheelForceControlDeltaSeconds = 0.0166667f;
 
@@ -717,7 +809,8 @@ private:
     bool bHasSmoothedRoadUp = false;
 
     bool bSkipVehicleInputSmoothingForCurrentRun = false;
-    float CurrentVehiclePhysicsStepSeconds = 0.0f;
+    bool bCaptureAsyncSnapshotForCurrentRun = false;
+    FVehicleAsyncStepSnapshot PendingAsyncSnapshot;
 
     // Train (VehicleType::Train) rail-guided kinematics & tuning
     EModelVehicleType VehicleType = EModelVehicleType::Car;

@@ -9,6 +9,10 @@
 #include "System/SafeFileIO.h"
 #include "System/WorldArchive.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
+
 namespace
 {
     using FDecodedPcm16 = FV3DDecodedPcm16;
@@ -70,7 +74,7 @@ namespace
         }
     }
 
-    FDecodedPcm16 DecodeWaveToPcm16(TArray<uint8>&& WaveBytes)
+    FDecodedPcm16 DecodeWaveToPcm16(TArray<uint8>&& WaveBytes, const int64 MaxDecodedBytes)
     {
         FDecodedPcm16 Result;
         if (WaveBytes.Num() < 44
@@ -149,9 +153,12 @@ namespace
         const int64 DecodedBytes64 = SampleCount64 * 2ll;
         if (FrameCount64 <= 0 || FrameCount64 > MAX_int32
             || DecodedBytes64 <= 0 || DecodedBytes64 > FGWorldArchive::MaxSoundBytes
+            || DecodedBytes64 > MaxDecodedBytes
             || DecodedBytes64 > MAX_int32)
         {
-            Result.Error = TEXT("Decoded sound exceeds the runtime PCM safety limit.");
+            // Check the caller's budget BEFORE an 8-bit WAV expands to PCM16. Checking only
+            // after decoding briefly allocated up to twice a short-effect request's budget.
+            Result.Error = TEXT("Decoded sound exceeds the request or runtime PCM safety limit.");
             return Result;
         }
 
@@ -285,12 +292,7 @@ void URuntimeSoundSubsystem::LoadPcmAsync(const FString& SoundReference, FV3DPcm
         FString Error;
         FDecodedPcm16 Decoded;
         if (!Reader->ReadSoundWave(UUID, WaveBytes, Error)) Decoded.Error = Error;
-        else Decoded = DecodeWaveToPcm16(MoveTemp(WaveBytes));
-        if (Decoded.Bytes.Num() > MaxBytes)
-        {
-            Decoded.Bytes.Empty();
-            Decoded.Error = TEXT("Decoded PCM exceeds this request's byte limit.");
-        }
+        else Decoded = DecodeWaveToPcm16(MoveTemp(WaveBytes), MaxBytes);
         FSafeFileIO::DispatchTrackedGameThread([WeakThis, Generation, Callback, Decoded = MoveTemp(Decoded)]() mutable
         {
             URuntimeSoundSubsystem* Self = WeakThis.Get();
@@ -302,3 +304,49 @@ void URuntimeSoundSubsystem::LoadPcmAsync(const FString& SoundReference, FV3DPcm
     });
     if (!bQueued) (*Callback)(nullptr, TEXT("Sound worker queue is shutting down."));
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FV3DPcmDecodeBudgetTest,
+    "V3DSimulator.Audio.DecodeBudgetAndLayout",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FV3DPcmDecodeBudgetTest::RunTest(const FString& Parameters)
+{
+    (void)Parameters;
+    // Tiny real WAV input exercises the actual in-place expansion and budget rejection.
+    // Four PCM8 samples expand from four to eight bytes without corrupting unread samples.
+    const auto MakeWave = []()
+    {
+        const uint8 HeaderAndSamples[] = {
+            'R','I','F','F',40,0,0,0, 'W','A','V','E',
+            'f','m','t',' ',16,0,0,0, 1,0,1,0,
+            0x80,0xbb,0,0, 0x80,0xbb,0,0, 1,0,8,0,
+            'd','a','t','a',4,0,0,0, 0,128,255,64
+        };
+        TArray<uint8> Bytes;
+        Bytes.Append(HeaderAndSamples, UE_ARRAY_COUNT(HeaderAndSamples));
+        return Bytes;
+    };
+    const FDecodedPcm16 Rejected = DecodeWaveToPcm16(MakeWave(), 7);
+    TestFalse(TEXT("Expansion exceeding the request budget is rejected"), Rejected.IsValid());
+    TestTrue(TEXT("Rejected decode publishes no samples"), Rejected.Bytes.IsEmpty());
+    const FDecodedPcm16 Decoded = DecodeWaveToPcm16(MakeWave(), 8);
+    if (!TestTrue(TEXT("Exact decode budget is accepted"), Decoded.IsValid())) return false;
+    const uint8 Expected[] = {0,128,0,0,0,127,0,192};
+    TestEqual(TEXT("PCM16 byte count"), Decoded.Bytes.Num(), 8);
+    TestTrue(TEXT("Expanded PCM preserves all source samples"),
+        FMemory::Memcmp(Decoded.Bytes.GetData(), Expected, sizeof(Expected)) == 0);
+
+    FDecodedPcm16 Invalid = Decoded;
+    Invalid.NumChannels = MAX_int32;
+    TestFalse(TEXT("Overflow-sized channel count is rejected"), Invalid.IsValid());
+    Invalid = Decoded;
+    Invalid.NumFrames += 1;
+    TestFalse(TEXT("Frame count cannot address beyond PCM storage"), Invalid.IsValid());
+    Invalid = Decoded;
+    Invalid.NumFrames = MAX_int32;
+    Invalid.NumChannels = 8;
+    TestFalse(TEXT("Frame product is checked without signed overflow"), Invalid.IsValid());
+    return true;
+}
+#endif

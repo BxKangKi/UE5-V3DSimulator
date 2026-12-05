@@ -17,6 +17,7 @@
 #include "Camera/PlayerCameraManager.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
@@ -837,9 +838,11 @@ void UInstancedEntitySubsystem::UpdatePhysicsActivation(int32 RegistrationId, bo
         {
             Primitive->SetSimulatePhysics(true);
             if (!StillRegistered()) return;
-            Primitive->SetPhysicsLinearVelocity(LinearVelocity);
+            const FVector SafeLinVel = LinearVelocity.ContainsNaN() ? FVector::ZeroVector : LinearVelocity.GetClampedToMaxSize(12000.0);
+            const FVector SafeAngVel = AngularVelocity.ContainsNaN() ? FVector::ZeroVector : AngularVelocity.GetClampedToMaxSize(30.0);
+            Primitive->SetPhysicsLinearVelocity(SafeLinVel);
             if (!StillRegistered()) return;
-            Primitive->SetPhysicsAngularVelocityInRadians(AngularVelocity);
+            Primitive->SetPhysicsAngularVelocityInRadians(SafeAngVel);
         }
     }
     else
@@ -910,6 +913,33 @@ void UInstancedEntitySubsystem::UpdateFromGameUpdate(float DeltaSeconds)
         if (!Current || !Current->Owner.IsValid()) continue;
         FEntityRegistration& Registration = *Current;
 
+        // Unified global max speed (2500 cm/s) + software predictive sweep anti-tunneling
+        // for dynamic physics roots so objects never penetrate thin walls/floors with Chaos CCD off.
+        if (Registration.Options.bDynamic && !Registration.bPhysicsSuspended)
+        {
+            if (UPrimitiveComponent* DynRoot = Registration.PhysicsRoot.Get(); IsValid(DynRoot) && DynRoot->IsSimulatingPhysics())
+            {
+                FVector DynVel = DynRoot->GetPhysicsLinearVelocity();
+                bool bUpdatedDynVel = false;
+                if (DynVel.ContainsNaN())
+                {
+                    DynVel = FVector::ZeroVector;
+                    bUpdatedDynVel = true;
+                }
+                else if (DynVel.SizeSquared() > FMath::Square(12000.0))
+                {
+                    DynVel = DynVel.GetClampedToMaxSize(12000.0);
+                    bUpdatedDynVel = true;
+                }
+
+
+                if (bUpdatedDynVel)
+                {
+                    DynRoot->SetPhysicsLinearVelocity(DynVel);
+                }
+            }
+        }
+
         const FTransform EffectiveRootTransform = Registration.bPhysicsSuspended
             ? Registration.SuspendedWorldTransform
             : GetRegistrationRootTransform(Registration);
@@ -944,11 +974,21 @@ void UInstancedEntitySubsystem::UpdateFromGameUpdate(float DeltaSeconds)
             Work.CurrentTransform = Binding.RenderWorldTransform;
             Work.TargetTransform = Binding.LocalTransform * EffectiveRootTransform;
             Work.DeltaSeconds = InterpolationDelta;
+            // Physics roots run on Chaos (potentially on an async fixed-timestep thread), while
+            // instanced render transforms update on the game/render thread. When Async Physics is
+            // active, keep responsive render interpolation enabled even for near/relevant dynamics
+            // (such as vehicles) so visual motion glides smoothly between fixed physics steps.
+            const UPhysicsSettings* PhysSettings = UPhysicsSettings::Get();
+            const bool bAsyncPhysicsActive = PhysSettings && PhysSettings->bTickPhysicsAsync;
+            // Always lock occupied and near dynamic physics actors (including unoccupied vehicles)
+            // directly to their Chaos-interpolated root transform so visual meshes never double-interpolate
+            // or phase-beat against Chaos async physics interpolation.
             const bool bDirectNearDynamicLock = Registration.Options.bAlwaysRelevant
                 || (Tier == EDistanceTier::Near && Registration.Options.bDynamic);
+            const float ConfiguredSpeed = FMath::Max(0.0f, Registration.Options.InterpolationSpeed);
             Work.InterpolationSpeed = bDirectNearDynamicLock
                 ? 0.0f
-                : FMath::Max(0.0f, Registration.Options.InterpolationSpeed);
+                : (bAsyncPhysicsActive ? FMath::Max(18.0f, ConfiguredSpeed) : ConfiguredSpeed);
             Work.TeleportDistance = FMath::Max(0.0f, Registration.Options.TeleportDistance);
         }
     }

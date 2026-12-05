@@ -11,10 +11,12 @@
 
 #include "CoreMinimal.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "Vehicle/VehiclePawn.h"
 #include "VehicleSubSystem.generated.h"
 
 class AVehiclePawn;
 class UGameUpdateSubSystem;
+class FVehicleChaosSimCallback;
 
 /**
  * World-level vehicle update coordinator.
@@ -42,9 +44,17 @@ public:
 
 private:
     TArray<TWeakObjectPtr<AVehiclePawn>> Vehicles;
+    // Reusable per-frame scratch buffers to eliminate GT heap churn across ticks.
+    TArray<AVehiclePawn*> ScratchVehiclePtrs;
+    TArray<AVehiclePawn::FVehicleParallelControlInput> ScratchControlInputs;
+    TArray<AVehiclePawn::FVehicleParallelControlOutput> ScratchControlOutputs;
+    TArray<AVehiclePawn::FVehicleAsyncStepSnapshot> ScratchAsyncSnapshots;
     int32 GameUpdateHandle = INDEX_NONE;
+    FVehicleChaosSimCallback* ChaosSimCallback = nullptr;
 
     void RegisterGameUpdate();
     void UnregisterGameUpdate();
+    void EnsureChaosSimCallbackRegistered();
+    void UnregisterChaosSimCallback();
     void CompactVehicles();
 };

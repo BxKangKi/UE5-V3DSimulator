@@ -82,6 +82,7 @@
 #include "GameFramework/Pawn.h"
 #include "GameFramework/Character.h"
 #include "HAL/FileManager.h"
+#include "HAL/PlatformTime.h"
 #include "Misc/Paths.h"
 #include "Misc/PackageName.h"
 #include "Templates/UnrealTemplate.h"
@@ -97,7 +98,7 @@ static constexpr int32 ToolbarSlotCount = 7;
 
 namespace
 {
-    constexpr int32 MaxSavedSceneReadinessAttempts = 120; // 30 seconds at 0.25 s intervals.
+    constexpr int32 MaxSavedSceneReadinessAttempts = 40; // 10 seconds at 0.25 s intervals.
     constexpr int32 MaxSavedSceneDataAttempts = 20; // Allow transient model-registration failures to settle for up to five seconds.
     constexpr float SavedSceneLoadRetryDelaySeconds = 0.25f;
 
@@ -853,6 +854,7 @@ void UGameManagerSubSystem::ApplyGameModeConfig(const AV3DSimulatorGameplayGameM
     UClass* ResolvedRain = Registry ? Registry->RainWeatherActorClass.Get() : nullptr;
     RainWeatherActorClass = IsUsableClass(ResolvedRain, AActor::StaticClass()) ? ResolvedRain : nullptr;
 
+    WeatherSurfaceDecalMaterial = Registry ? Registry->WeatherSurfaceDecalMaterial.Get() : nullptr;
     PlacementGridMaterial = Registry ? Registry->PlacementGridMaterial.Get() : nullptr;
 
     if (!bMaterialDefaultAssetResolved)
@@ -1033,6 +1035,7 @@ void UGameManagerSubSystem::StartGameplaySessionInternal(
         AddPath(Registry->WorldEnvManagerClass.ToSoftObjectPath());
         AddPath(Registry->WaterActorClass.ToSoftObjectPath());
         AddPath(Registry->RainWeatherActorClass.ToSoftObjectPath());
+        AddPath(Registry->WeatherSurfaceDecalMaterial.ToSoftObjectPath());
         AddPath(Registry->PlacementGridMaterial.ToSoftObjectPath());
         AddPath(Registry->LoadingWidgetClass.ToSoftObjectPath());
         AddPath(Registry->TerrainMaterial.ToSoftObjectPath());
@@ -1930,6 +1933,7 @@ void UGameManagerSubSystem::InitializeRuntimeWorldState()
     ResetInitialPlayerTransformState();
     bRuntimeWorldStateInitialized = true;
     bWorldLoadCompleted = false;
+    WorldSystemsStallStartedAt = 0.0;
 
     SetWorldLoading(true);
     SetLoadingStatus(FMath::Max(LoadingStatus, 0.70f));
@@ -2203,10 +2207,17 @@ void UGameManagerSubSystem::LoadWorldData()
                     }
 
                     Manager->SetWorldData(Manager->ActiveWorldData);
-                    if (auto* Scripts = Manager->GetWorld()->GetSubsystem<USimulationScriptSubsystem>())
+                    UWorld* ManagerWorld = Manager->GetWorld();
+                    if (!ManagerWorld)
+                    {
+                        Manager->FailWorldStartup(TEXT("World startup failed: world became unavailable during configuration."));
+                        return;
+                    }
+                    if (auto* Scripts = ManagerWorld->GetSubsystem<USimulationScriptSubsystem>())
                         Scripts->Configure(MoveTemp(CommandConfig));
                     FString EnvironmentError;
-                    if (!Manager->GetWorld()->GetSubsystem<UWorldEnvironmentSubsystem>()->Configure(Config.JsonObject, EnvironmentError))
+                    UWorldEnvironmentSubsystem* EnvironmentSubsystem = ManagerWorld->GetSubsystem<UWorldEnvironmentSubsystem>();
+                    if (!EnvironmentSubsystem || !EnvironmentSubsystem->Configure(Config.JsonObject, EnvironmentError))
                     {
                         Manager->FailWorldStartup(EnvironmentError);
                         return;
@@ -2762,7 +2773,7 @@ void UGameManagerSubSystem::ApplyLevelSettings()
     {
         if (UWeatherSubsystem* Weather = GameInstance->GetSubsystem<UWeatherSubsystem>())
         {
-            Weather->ConfigureWeatherActorClass(RainWeatherActorClass);
+            Weather->ConfigureWeatherAssets(RainWeatherActorClass, WeatherSurfaceDecalMaterial);
             Weather->SetWeatherCamera(CurrentCamera.Get());
             Weather->ConfigureFromWorldData(ActiveWorldData);
         }
@@ -2833,12 +2844,68 @@ void UGameManagerSubSystem::SaveWorldDataDelayed()
 
 void UGameManagerSubSystem::LoadWorldAsync()
 {
-    if (bWorldLoadCompleted)
+    // An already-queued next-tick callback can outlive a terminal startup failure or travel.
+    if (bWorldLoadCompleted || !bManagerStarted || !bIsWorldLoading)
     {
         return;
     }
 
-    if (CheckWorldSystemsLoaded())
+    if (IsValid(StreamSubSystem) && StreamSubSystem->HasStartupFailed())
+    {
+        FailWorldStartup(TEXT("World scene streaming reported a terminal startup failure. See the preceding loading diagnostic."));
+        return;
+    }
+    if (UWorldObjectStreamingSubsystem* Chunks = GetWorld()
+        ? GetWorld()->GetSubsystem<UWorldObjectStreamingSubsystem>() : nullptr)
+    {
+        if (!Chunks->GetInitialLoadFailure().IsEmpty())
+        {
+            bSavedSceneLoadFailed = true;
+            bSavedSceneLoadInProgress = false;
+            FailWorldStartup(Chunks->GetInitialLoadFailure());
+            return;
+        }
+    }
+
+    const double Now = FPlatformTime::Seconds();
+    if (Now >= NextWorldLoadDiagnosticAt)
+    {
+        NextWorldLoadDiagnosticAt = Now + 5.0;
+        const UWorldObjectStreamingSubsystem* Chunks = GetWorld()
+            ? GetWorld()->GetSubsystem<UWorldObjectStreamingSubsystem>() : nullptr;
+        UE_LOG(LogTemp, Display, TEXT("[WorldLoading] %.1f%% | %s | %s | saved=%d failed=%d"),
+            LoadingStatus * 100.0f,
+            IsValid(StreamSubSystem) ? *StreamSubSystem->DescribeStartupWait() : TEXT("Scenes unavailable"),
+            Chunks ? *Chunks->DescribeLoadingState() : TEXT("Chunks unavailable"),
+            bSavedSceneLoaded, bSavedSceneLoadFailed);
+    }
+
+    bool bWorldSystemsReady = CheckWorldSystemsLoaded();
+    if (!bWorldSystemsReady && LoadingStatus >= 0.95f)
+    {
+        if (WorldSystemsStallStartedAt <= 0.0)
+        {
+            WorldSystemsStallStartedAt = Now;
+        }
+        else if (Now - WorldSystemsStallStartedAt >= 15.0)
+        {
+            const UWorldObjectStreamingSubsystem* Chunks = GetWorld()
+                ? GetWorld()->GetSubsystem<UWorldObjectStreamingSubsystem>() : nullptr;
+            UE_LOG(LogTemp, Warning,
+                TEXT("[WorldLoading] Startup stalled at %.1f%% for 15s; entering world while background streaming continues. %s | %s"),
+                LoadingStatus * 100.0f,
+                IsValid(StreamSubSystem) ? *StreamSubSystem->DescribeStartupWait() : TEXT("Scenes unavailable"),
+                Chunks ? *Chunks->DescribeLoadingState() : TEXT("Chunks unavailable"));
+            WorldSystemsStallStartedAt = 0.0;
+            bWorldSystemsReady = true;
+        }
+    }
+    else
+    {
+        WorldSystemsStallStartedAt = 0.0;
+    }
+
+    if (bWorldSystemsReady)
     {
         // Re-run the idempotent .dat restore when world streaming is ready.
         // The earlier next-tick attempt can legitimately occur before the persistent GameInstance
@@ -2847,6 +2914,7 @@ void UGameManagerSubSystem::LoadWorldAsync()
         {
             LoadSavedScene();
         }
+        if (!bIsWorldLoading) return; // A synchronous failure must not be overwritten with 100%.
 
         // The initial chunk set is a real loading node, not a post-load side effect. Wait while validation or
         // a bounded retry is pending. A terminal/partial failure is allowed to enter the world, but
@@ -2868,14 +2936,6 @@ void UGameManagerSubSystem::LoadWorldAsync()
         if (!GetWorld() || GetWorld()->GetNetMode() != NM_Client)
         {
             SaveWorldDataDelayed();
-        }
-
-        if (!GetGamePaused())
-        {
-            if (APlayerCharacterController* PlayerController = Cast<APlayerCharacterController>(UGameplayStatics::GetPlayerController(this, 0)))
-            {
-                PlayerController->ApplyGameInputMode();
-            }
         }
     }
     else
@@ -3276,7 +3336,7 @@ void UGameManagerSubSystem::ClearTransientRuntimeReferences()
     {
         if (UWeatherSubsystem* Weather = GameInstance->GetSubsystem<UWeatherSubsystem>())
         {
-            Weather->StopWeather();
+            Weather->ShutdownWeather();
         }
     }
 
@@ -3310,6 +3370,7 @@ void UGameManagerSubSystem::ClearTransientRuntimeReferences()
     WorldEnvManagerClass = AWorldEnvManager::StaticClass();
     WaterClass = nullptr;
     RainWeatherActorClass = nullptr;
+    WeatherSurfaceDecalMaterial = nullptr;
     OceanTransform = FTransform::Identity;
 
     EquippedWeapon = nullptr;
@@ -3347,6 +3408,8 @@ void UGameManagerSubSystem::ClearTransientRuntimeReferences()
     LastTraceDirection = FVector::ForwardVector;
     LastSaveMessage.Empty();
     bSavedSceneLoaded = false;
+    NextWorldLoadDiagnosticAt = 0.0;
+    SavedSceneInitialWaitStartedAt = 0.0;
     bSavedSceneLoadInProgress = false;
     bSavedSceneLoadFailed = false;
     SavedSceneReadinessAttemptCount = 0;
@@ -6060,20 +6123,63 @@ void UGameManagerSubSystem::CancelProjectBuild()
 bool UGameManagerSubSystem::LoadSavedScene()
 {
     check(IsInGameThread());
-    UWorldObjectStreamingSubsystem* Chunks = GetWorld() ? GetWorld()->GetSubsystem<UWorldObjectStreamingSubsystem>() : nullptr;
+    UWorld* World = GetWorld();
+    if (World && World->GetNetMode() == NM_Client)
+    {
+        // Non-authority clients receive world objects via replication rather than local .dat restoration.
+        bSavedSceneLoadInProgress = false;
+        bSavedSceneLoaded = true;
+        bSavedSceneLoadFailed = false;
+        SavedSceneReadinessAttemptCount = 0;
+        SavedSceneDataAttemptCount = 0;
+        SavedSceneInitialWaitStartedAt = 0.0;
+        return true;
+    }
+    UWorldObjectStreamingSubsystem* Chunks = World ? World->GetSubsystem<UWorldObjectStreamingSubsystem>() : nullptr;
     if (!Chunks || !Chunks->IsRunning())
     {
+        // LoadWorldAsync polls every frame. Only the scheduled retry may consume the next
+        // attempt; otherwise 120 nominal quarter-second retries expire in 120 frames.
+        if (World && World->GetTimerManager().IsTimerActive(SavedSceneLoadRetryTimerHandle))
+            return false;
         ++SavedSceneReadinessAttemptCount;
         ScheduleSavedSceneLoadRetry(TEXT("world-object chunk streamer is not ready"), true);
         return false;
     }
-    if (!Chunks->IsInitialAreaReady()) return false;
+    if (!Chunks->GetInitialLoadFailure().IsEmpty())
+    {
+        bSavedSceneLoadFailed = true;
+        bSavedSceneLoadInProgress = false;
+        SavedSceneInitialWaitStartedAt = 0.0;
+        FailWorldStartup(Chunks->GetInitialLoadFailure());
+        return false;
+    }
+    if (!Chunks->IsInitialAreaReady())
+    {
+        const double Now = FPlatformTime::Seconds();
+        if (SavedSceneInitialWaitStartedAt <= 0.0)
+        {
+            SavedSceneInitialWaitStartedAt = Now;
+        }
+        else if (Now - SavedSceneInitialWaitStartedAt >= 10.0)
+        {
+            UE_LOG(LogTemp, Warning,
+                TEXT("Initial world-object chunk wait exceeded 10s; entering world with autosave locked. State=%s"),
+                *Chunks->DescribeLoadingState());
+            bSavedSceneLoadFailed = true;
+            bSavedSceneLoadInProgress = false;
+            SavedSceneInitialWaitStartedAt = 0.0;
+            return false;
+        }
+        return false;
+    }
     // Missing model UUIDs remain in their original .dat chunks and are intentionally ignored.
     bSavedSceneLoadInProgress = false;
     bSavedSceneLoaded = true;
     bSavedSceneLoadFailed = false;
     SavedSceneReadinessAttemptCount = 0;
     SavedSceneDataAttemptCount = 0;
+    SavedSceneInitialWaitStartedAt = 0.0;
     LastSaveMessage = TEXT("Initial-radius world object chunks finished loading.");
     NotifyStateChanged();
     return true;

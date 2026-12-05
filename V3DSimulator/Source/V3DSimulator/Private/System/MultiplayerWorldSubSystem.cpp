@@ -20,6 +20,9 @@
 #include "UI/LoadingHUDWidget.h"
 #include "UObject/UObjectGlobals.h"
 #include "Engine/World.h"
+#include "Character/PlayerCharacterController.h"
+#include "Engine/GameViewportClient.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "System/GameManagerSubSystem.h"
@@ -142,10 +145,29 @@ void UMultiplayerWorldSubSystem::ShowConnectionWidget()
     if (!IsValid(ConnectionWidget)) return;
     if (!ConnectionWidget->IsInViewport()) ConnectionWidget->AddToPlayerScreen(200);
     ConnectionWidget->RefreshLoadingStatus();
-    UWidgetBlueprintLibrary::SetInputMode_UIOnlyEx(Controller, ConnectionWidget, EMouseLockMode::DoNotLock, true);
-    Controller->bShowMouseCursor = true;
-    Controller->bEnableClickEvents = true;
-    Controller->bEnableMouseOverEvents = true;
+    if (APlayerCharacterController* V3DController = Cast<APlayerCharacterController>(Controller))
+    {
+        V3DController->ApplyUIInputMode(ConnectionWidget);
+    }
+    else
+    {
+        Controller->SetShowMouseCursor(true);
+        Controller->CurrentMouseCursor = EMouseCursor::Default;
+        Controller->bEnableClickEvents = true;
+        Controller->bEnableMouseOverEvents = true;
+        UWidgetBlueprintLibrary::SetInputMode_UIOnlyEx(Controller, ConnectionWidget, EMouseLockMode::DoNotLock, true);
+        if (UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr)
+        {
+            ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+            ViewportClient->SetMouseLockMode(EMouseLockMode::DoNotLock);
+            ViewportClient->SetHideCursorDuringCapture(false);
+        }
+        if (FSlateApplication::IsInitialized())
+        {
+            FSlateApplication::Get().ReleaseAllPointerCapture();
+            FSlateApplication::Get().QueryCursor();
+        }
+    }
 }
 
 FText UMultiplayerWorldSubSystem::GetConnectionStatusText() const

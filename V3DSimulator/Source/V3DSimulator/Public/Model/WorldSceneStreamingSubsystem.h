@@ -72,6 +72,8 @@ public:
     bool IsInitialWorldReady();
     bool IsPlayerLoaded() const;
     float GetLoadingStatus() const;
+    /** Read-only diagnostics; does not start loads or change readiness. */
+    FString DescribeStartupWait() const;
 
     /** Preloads a destination without moving the player; current and destination areas may coexist. */
     void SetPriorityStreamingFocus(const FVector& WorldLocation);

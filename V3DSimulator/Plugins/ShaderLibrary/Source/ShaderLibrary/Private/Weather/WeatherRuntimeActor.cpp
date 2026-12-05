@@ -1,232 +1,151 @@
 #include "Weather/WeatherRuntimeActor.h"
-
-#include "Components/PostProcessComponent.h"
+#include "Weather/WeatherSurfaceComponent.h"
+#include "WeatherPrecipitationComponent.h"
+#include "PrecipitationField.h"
+#include "Components/DecalComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
-#include "Components/SceneComponent.h"
-#include "Engine/TextureRenderTarget2D.h"
-#include "Materials/MaterialParameterCollection.h"
-#include "Materials/MaterialInstanceDynamic.h"
-#include "Materials/MaterialInterface.h"
+#include "Engine/World.h"
 #include "NiagaraComponent.h"
 #include "NiagaraSystem.h"
-#include "Kismet/KismetMaterialLibrary.h"
-#include "Weather/WeatherRuntimeSubsystem.h"
-#include "Engine/World.h"
-#include "Engine/GameInstance.h"
-#include "UObject/UObjectGlobals.h"
-
-namespace
-{
-    static const TCHAR* NAME_Intensity = TEXT("Intensity");
-    static const TCHAR* NAME_WeatherIntensity = TEXT("WeatherIntensity");
-    static const TCHAR* NAME_RainIntensity = TEXT("RainIntensity");
-    static const TCHAR* NAME_Precipitation = TEXT("Precipitation");
-    static const TCHAR* NAME_WeatherMode = TEXT("WeatherMode");
-
-    static bool IsSnowPreset(const FString& Preset)
-    {
-        return Preset.Contains(TEXT("Snow"), ESearchCase::IgnoreCase)
-            || Preset.Contains(TEXT("Blizzard"), ESearchCase::IgnoreCase)
-            || Preset.Contains(TEXT("Sleet"), ESearchCase::IgnoreCase);
-    }
-}
+#include "GameFramework/PlayerController.h"
+#include "Camera/PlayerCameraManager.h"
 
 AWeatherRuntimeActor::AWeatherRuntimeActor()
 {
-    PrimaryActorTick.bCanEverTick = true;
-    PrimaryActorTick.TickInterval = 0.0f;
-
-    SceneCapture = CreateDefaultSubobject<USceneCaptureComponent2D>(TEXT("RainCapture"));
-    SetRootComponent(SceneCapture);
-    SceneCapture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_RenderScenePrimitives;
-    SceneCapture->CaptureSource = ESceneCaptureSource::SCS_DeviceDepth;
-    SceneCapture->bCaptureEveryFrame = true;
-    SceneCapture->bCaptureOnMovement = true;
-    SceneCapture->ProjectionType = ECameraProjectionMode::Orthographic;
-    SceneCapture->OrthoWidth = CaptureOrthoWidth;
-    SceneCapture->bAutoCalculateOrthoPlanes = false;
-    SceneCapture->bUpdateOrthoPlanes = true;
-    SceneCapture->CustomNearClippingPlane = 50.0f;
-    SceneCapture->MaxViewDistanceOverride = CaptureMaxViewDistance;
-    SceneCapture->SetRelativeRotation(FRotator(90.0f, 0.0f, 0.0f));
-
-    Niagara = CreateDefaultSubobject<UNiagaraComponent>(TEXT("RainNiagara"));
-    Niagara->SetupAttachment(SceneCapture);
-    Niagara->SetRelativeRotation(FRotator(-90.0f, 0.0f, 0.0f));
-
-    PostProcess = CreateDefaultSubobject<UPostProcessComponent>(TEXT("WeatherPostProcess"));
-    PostProcess->SetupAttachment(SceneCapture);
-    PostProcess->bUnbound = true;
-    PostProcess->bEnabled = true;
-    PostProcess->BlendWeight = 1.0f;
+    PrimaryActorTick.bCanEverTick=true;
+    PrimaryActorTick.TickGroup=TG_PostUpdateWork;
+    auto* Origin=CreateDefaultSubobject<USceneComponent>(TEXT("WeatherOrigin"));
+    SetRootComponent(Origin);
+    SceneCapture=CreateDefaultSubobject<USceneCaptureComponent2D>(TEXT("RainCapture"));
+    SceneCapture->SetupAttachment(Origin); SceneCapture->SetAbsolute(true,true,true);
+    SceneCapture->bCaptureEveryFrame=false; SceneCapture->bCaptureOnMovement=false;
+    SceneCapture->bAutoActivate=false;
+    Niagara=CreateDefaultSubobject<UNiagaraComponent>(TEXT("RainNiagara"));
+    Niagara->SetupAttachment(Origin); Niagara->SetAbsolute(true,false,false); Niagara->SetRelativeRotation(FRotator(-90,0,0)); Niagara->bAutoActivate=false;
+    SurfaceDecal=CreateDefaultSubobject<UDecalComponent>(TEXT("WeatherSurfaceDecal"));
+    SurfaceDecal->SetupAttachment(Origin); SurfaceDecal->SetAbsolute(true,true,true);
+    SurfaceDecal->SetRelativeRotation(FRotator(-90,0,0)); SurfaceDecal->SetFadeScreenSize(0.f);
+    SurfaceDecal->SetVisibility(false);
+    Surface=CreateDefaultSubobject<UWeatherSurfaceComponent>(TEXT("SurfaceWeather"));
+    Precipitation=CreateDefaultSubobject<UWeatherPrecipitationComponent>(TEXT("PrecipitationSprites"));
+    Precipitation->SetupAttachment(Origin);
+    Precipitation->SetAbsolute(true,true,true);
 }
-
+void AWeatherRuntimeActor::PostInitializeComponents()
+{
+    Super::PostInitializeComponents();
+    if (IsValid(SurfaceDecal))
+    {
+        SurfaceDecal->SetVisibility(false);
+        SurfaceDecal->SetHiddenInGame(true);
+    }
+}
 void AWeatherRuntimeActor::BeginPlay()
 {
     Super::BeginPlay();
-    if (IsValid(SceneCapture))
+    if (IsValid(SurfaceDecal))
     {
-        SceneCapture->OrthoWidth = CaptureOrthoWidth;
-        SceneCapture->MaxViewDistanceOverride = CaptureMaxViewDistance;
+        SurfaceDecal->SetVisibility(false);
+        SurfaceDecal->SetHiddenInGame(true);
     }
-    UpdateRainCaptureParameters();
-    UpdateWeatherPostProcess();
+    // The shipped Blueprint serializes the old fixed 30 m system. A project can
+    // still assign its own Niagara rain system; snow always has a native fallback.
+    if (Niagara)
+    {
+        const UNiagaraSystem* Asset = Niagara->GetAsset();
+        bUseCustomRain = Asset && Asset->GetPathName() != TEXT("/ShaderLibrary/Niagara/Weather/NG_Weather.NG_Weather");
+        Niagara->DeactivateImmediate();
+        Niagara->SetVisibility(false);
+        if (!bUseCustomRain) Niagara->SetComponentTickEnabled(false);
+    }
+    if (Surface)
+    {
+        Surface->Bind(SceneCapture,bUseCustomRain ? Niagara.Get() : nullptr,SurfaceDecal);
+        Surface->SetPrecipitation(bSnow,Intensity);
+    }
+    ApplyCustomRainSettings();
 }
 
-void AWeatherRuntimeActor::Tick(float DeltaSeconds)
+void AWeatherRuntimeActor::ApplyCustomRainSettings()
 {
-    Super::Tick(DeltaSeconds);
-    if (!FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0.0f)
+    if (!bUseCustomRain || !Niagara) return;
+    const bool Rain = !bSnow && Intensity > 0.f;
+    Niagara->SetVariableFloat(TEXT("RainIntensity"), Rain ? Intensity : 0.f);
+    Niagara->SetVariableFloat(TEXT("Intensity"), Intensity);
+    Niagara->SetVariableFloat(TEXT("WeatherIntensity"), Intensity);
+    if (!Rain)
     {
+        if (Niagara->IsActive()) Niagara->DeactivateImmediate();
+        Niagara->SetVisibility(false);
+    }
+}
+void AWeatherRuntimeActor::SetSurfaceMaterial(UMaterialInterface* M) { if (Surface) Surface->SetMaterial(M); }
+void AWeatherRuntimeActor::SetRenderRadius(float Cm)
+{
+    if (FMath::IsFinite(Cm) && Cm>0.f) RenderRadiusCm=FMath::Min(Cm,3276800.f);
+    if (Surface) Surface->SetRadius(RenderRadiusCm);
+}
+void AWeatherRuntimeActor::SetWaterBounds(const TArray<FWeatherWaterBox>& InBounds)
+{
+    if (Surface) Surface->SetWaterBounds(InBounds);
+}
+bool AWeatherRuntimeActor::HasSurfaceDeposits() const { return Surface && Surface->HasDeposits(); }
+float AWeatherRuntimeActor::GetSurfaceCoverage() const { return Surface ? Surface->GetCoverage() : 0.f; }
+void AWeatherRuntimeActor::SetWeatherCamera(USceneComponent* Camera) { WeatherCamera=Camera; }
+void AWeatherRuntimeActor::ConfigureWeather(const FString& Preset,float Level,USceneComponent* Camera)
+{
+    SetWeatherCamera(Camera);
+    bSnow=Preset.Contains(TEXT("snow"),ESearchCase::IgnoreCase) || Preset.Contains(TEXT("blizzard"),ESearchCase::IgnoreCase)
+        || Preset.Contains(TEXT("sleet"),ESearchCase::IgnoreCase);
+    Intensity=Preset.Equals(TEXT("clear"),ESearchCase::IgnoreCase) || !FMath::IsFinite(Level) ? 0.f : FMath::Clamp(Level,0.f,1.f);
+    bRetireWhenDry = Intensity <= 0.f;
+    if (Surface) Surface->SetPrecipitation(bSnow,Intensity);
+    if (Precipitation && bUseCustomRain && !bSnow) Precipitation->Stop();
+    ApplyCustomRainSettings();
+}
+void AWeatherRuntimeActor::Tick(float Dt)
+{
+    Super::Tick(Dt);
+    UWorld* World=GetWorld();
+    if (!World || GetNetMode()==NM_DedicatedServer) return;
+    FVector Look=FVector::ForwardVector;
+    FVector Right=FVector::RightVector;
+    if (auto* Camera=WeatherCamera.Get())
+    { LastObserver=Camera->GetComponentLocation(); Look=Camera->GetForwardVector(); Right=Camera->GetRightVector(); bHasObserver=true; }
+    else if (const auto* PC=World->GetFirstPlayerController(); PC && PC->PlayerCameraManager)
+    {
+        LastObserver=PC->PlayerCameraManager->GetCameraLocation();
+        const FQuat View=PC->PlayerCameraManager->GetCameraRotation().Quaternion();
+        Look=View.GetForwardVector(); Right=View.GetRightVector(); bHasObserver=true;
+    }
+    if (!bHasObserver || !FMath::IsFinite(Dt) || Dt<=0.f) return;
+    // Smooth ~3 s ramp for precipitation particles so rain/snow starts and stops gradually.
+    VisualIntensity = FMath::FInterpConstantTo(VisualIntensity, Intensity, Dt, 1.f / 3.f);
+    if (bRetireWhenDry && VisualIntensity <= 0.001f && (!Surface || !Surface->HasDeposits())) { Destroy(); return; }
+    SetActorLocation(LastObserver,false,nullptr,ETeleportType::TeleportPhysics);
+    if (Surface)
+    {
+        Surface->SetRates(WetnessRiseRate,WetnessDryRate,SnowAccumulationRate,SnowMeltRate);
+        Surface->Update(LastObserver,Look,Dt);
+    }
+    if (VisualIntensity<=0.001f)
+    {
+        if (Precipitation) Precipitation->Stop();
         return;
     }
-
-    if (USceneComponent* Camera = WeatherCamera.Get())
+    const double Height=FMath::IsFinite(CaptureHeightOffset) ? CaptureHeightOffset : 1500.;
+    if (bUseCustomRain && !bSnow && Niagara)
     {
-        SetActorLocation(
-            Camera->GetComponentLocation() + FVector(0.0f, 0.0f, CaptureHeightOffset),
-            false,
-            nullptr,
-            ETeleportType::TeleportPhysics);
-    }
-
-    const bool bSnow = IsSnowPreset(WeatherPreset);
-    const float Target = WeatherIntensity;
-    if (bSnow)
-    {
-        if (Target > 0.001f)
+        Niagara->SetWorldLocation(LastObserver+FVector(0.,0.,Height));
+        if (!Surface || Surface->HasRainImage())
         {
-            SurfaceCoverage = FMath::FInterpTo(
-                SurfaceCoverage, Target, DeltaSeconds, SnowAccumulationRate * 6.0f);
-        }
-        else
-        {
-            SurfaceCoverage = FMath::Max(0.0f, SurfaceCoverage - SnowMeltRate * DeltaSeconds);
+            if (!Niagara->IsVisible()) Niagara->SetVisibility(true);
+            if (!Niagara->IsActive()) Niagara->Activate(true);
         }
     }
-    else if (Target > 0.001f)
+    else if (Precipitation)
     {
-        SurfaceCoverage = FMath::FInterpTo(
-            SurfaceCoverage, Target, DeltaSeconds, WetnessRiseRate);
+        const float Metres=FMath::IsFinite(PrecipitationRadiusMeters) ? FMath::Clamp(PrecipitationRadiusMeters,30.f,500.f) : WeatherField::DefaultRadiusM;
+        Precipitation->DrawWeather(LastObserver,Look,Right,FMath::Min(RenderRadiusCm,Metres*100.f),Height,Dt,VisualIntensity,bSnow,Surface);
     }
-    else
-    {
-        SurfaceCoverage = FMath::Max(0.0f, SurfaceCoverage - WetnessDryRate * DeltaSeconds);
-    }
-
-    UpdateRainCaptureParameters();
-    UpdateWeatherPostProcess();
-}
-
-void AWeatherRuntimeActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
-{
-    WeatherCamera.Reset();
-    WeatherPostProcessMID = nullptr;
-    CachedPostProcessMPC = nullptr;
-    bTriedLoadPostProcessMPC = false;
-    LastAppliedCoverage = -1.0f;
-    LastAppliedIntensity = -1.0f;
-    LastAppliedSnowMode = -1;
-    Super::EndPlay(EndPlayReason);
-}
-
-void AWeatherRuntimeActor::ConfigureWeather(const FString& InPreset, float InIntensity, USceneComponent* InCamera)
-{
-    WeatherPreset = InPreset.IsEmpty() ? TEXT("Rain") : InPreset;
-    WeatherIntensity = FMath::Clamp(InIntensity, 0.0f, 1.0f);
-    SetWeatherCamera(InCamera);
-
-    if (IsValid(Niagara))
-    {
-        Niagara->SetFloatParameter(NAME_Intensity, WeatherIntensity);
-        Niagara->SetFloatParameter(NAME_WeatherIntensity, WeatherIntensity);
-        const bool bSnow = IsSnowPreset(WeatherPreset);
-        Niagara->SetVisibility(!bSnow && WeatherIntensity > 0.001f, true);
-        Niagara->SetFloatParameter(NAME_RainIntensity, bSnow ? 0.0f : WeatherIntensity);
-    }
-
-    UpdateWeatherPostProcess();
-}
-
-void AWeatherRuntimeActor::SetWeatherCamera(USceneComponent* InCamera)
-{
-    WeatherCamera = InCamera;
-    if (USceneComponent* Camera = WeatherCamera.Get())
-    {
-        SetActorLocation(Camera->GetComponentLocation() + FVector(0.0f, 0.0f, CaptureHeightOffset), false, nullptr, ETeleportType::TeleportPhysics);
-    }
-}
-
-void AWeatherRuntimeActor::UpdateRainCaptureParameters()
-{
-    if (!IsValid(SceneCapture) || !IsValid(Niagara))
-    {
-        return;
-    }
-
-    const FTransform CaptureTransform = SceneCapture->GetComponentTransform();
-    const FVector Location = CaptureTransform.GetLocation();
-    const FQuat Rotation = CaptureTransform.GetRotation();
-    const FVector Forward = Rotation.GetForwardVector();
-    const FVector Right = Rotation.GetRightVector();
-    const FVector Up = Rotation.GetUpVector();
-    const float MaxView = FMath::Max(0.0f, CaptureMaxViewDistance);
-    const FPlane XPlane(Location.X, Location.Y, Location.Z, SceneCapture->OrthoWidth);
-    const FPlane YPlane(Right.X, Right.Y, Right.Z, 1.0f);
-    const FPlane ZPlane(Up.X, Up.Y, Up.Z, SceneCapture->CustomNearClippingPlane);
-    const FPlane WPlane(Forward.X, Forward.Y, Forward.Z, MaxView);
-    Niagara->SetFloatParameter(TEXT("MaxViewDistanceOverride"), MaxView);
-    Niagara->SetVariableMatrix(TEXT("Matrix"), FMatrix(XPlane, YPlane, ZPlane, WPlane));
-}
-
-void AWeatherRuntimeActor::UpdateWeatherPostProcess()
-{
-    if (!IsValid(WeatherPostProcessMID))
-    {
-        return;
-    }
-
-    const bool bSnow = IsSnowPreset(WeatherPreset);
-    const int32 SnowMode = bSnow ? 1 : 0;
-    const float ClampedCoverage = FMath::Clamp(SurfaceCoverage, 0.0f, 1.0f);
-
-    const bool bCoverageChanged = !FMath::IsNearlyEqual(ClampedCoverage, LastAppliedCoverage, 0.001f);
-    const bool bIntensityChanged = !FMath::IsNearlyEqual(WeatherIntensity, LastAppliedIntensity, 0.001f);
-    const bool bModeChanged = (SnowMode != LastAppliedSnowMode);
-
-    if (!bCoverageChanged && !bIntensityChanged && !bModeChanged)
-    {
-        return;
-    }
-
-    WeatherPostProcessMID->SetScalarParameterValue(NAME_Precipitation, ClampedCoverage);
-    WeatherPostProcessMID->SetScalarParameterValue(TEXT("Wetness"), bSnow ? 0.0f : ClampedCoverage);
-    WeatherPostProcessMID->SetScalarParameterValue(TEXT("SnowAccumulation"), bSnow ? ClampedCoverage : 0.0f);
-    WeatherPostProcessMID->SetScalarParameterValue(TEXT("WeatherIntensity"), WeatherIntensity);
-
-    if (bModeChanged)
-    {
-        if (!bTriedLoadPostProcessMPC)
-        {
-            bTriedLoadPostProcessMPC = true;
-            CachedPostProcessMPC = LoadObject<UMaterialParameterCollection>(
-                nullptr, TEXT("/ShaderLibrary/PostProcess/MPC_PostProcess.MPC_PostProcess"));
-        }
-
-        if (IsValid(CachedPostProcessMPC))
-        {
-            if (UWorld* World = GetWorld())
-            {
-                UKismetMaterialLibrary::SetScalarParameterValue(
-                    World,
-                    CachedPostProcessMPC.Get(),
-                    NAME_WeatherMode,
-                    bSnow ? 1.0f : 0.0f);
-            }
-        }
-    }
-
-    LastAppliedCoverage = ClampedCoverage;
-    LastAppliedIntensity = WeatherIntensity;
-    LastAppliedSnowMode = SnowMode;
 }

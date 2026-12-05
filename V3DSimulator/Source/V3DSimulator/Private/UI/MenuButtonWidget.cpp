@@ -154,6 +154,17 @@ void UMenuButtonWidget::TriggerClick()
     }
 }
 
+void UMenuButtonWidget::SetInstantTouchClickMode(const bool bInstant)
+{
+    UButton* Button = IsValid(NativeButton) ? NativeButton.Get() : AssignedButton.Get();
+    if (IsValid(Button))
+    {
+        Button->SetClickMethod(bInstant ? EButtonClickMethod::MouseDown : EButtonClickMethod::DownAndUp);
+        Button->SetTouchMethod(bInstant ? EButtonTouchMethod::Down : EButtonTouchMethod::DownAndUp);
+        SetIsFocusable(false);
+    }
+}
+
 void UMenuButtonWidget::HandleNativeButtonClicked()
 {
     TriggerClick();

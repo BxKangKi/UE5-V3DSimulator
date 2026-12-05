@@ -9,11 +9,13 @@
  */
 
 #include "Character/CharacterFunctionLibrary.h"
+#include "Character/HairBonePolicy.h"
 #include "System/MacroLibrary.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/RigidBodyIndexPair.h"
 #include "PhysicsEngine/BodyInstance.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "PhysicsEngine/ShapeElem.h"
 #include "PhysicsEngine/ConstraintInstance.h"
@@ -29,19 +31,24 @@
 
 namespace SecondaryPhysicsTuning
 {
-    // One gram per hair body, independent of imported collider volume/scale.
-    // Keep this strictly positive so Chaos can compute inverse mass/inertia.
-    constexpr float HairBodyMassKg = 0.001f;
+    // Keep hair body mass large enough (150g) to prevent extreme inverse-inertia (1/I)
+    // Chaos solver impulses / AccumulatedImpulse NaN. ParentDominates + ContactTransferScale=0
+    // + ECR_Ignore keep hair completely weightless on the character.
+    constexpr float HairBodyMassKg = 0.15f;
     // Smooth aerodynamic drag + rotational damping to prevent whipping/popping during fast travel.
-    constexpr float HairLinearDamping = 3.5f;
-    constexpr float HairAngularDamping = 8.0f;
+    // Lower world-space linear damping prevents high-speed character movement from dragging hair backward.
+    constexpr float HairLinearDamping = 1.1f;
+    constexpr float HairAngularDamping = 8.5f;
     constexpr float HairMaxAngularVelocityDeg = 220.0f;
     constexpr float HairMaxDepenetrationVelocity = 40.0f;
-    constexpr float HairMaxRelativeLinearSpeedCmPerSec = 260.0f;
+    constexpr float HairMaxRelativeLinearSpeedCmPerSec = 220.0f;
     constexpr float HairSwingLimitDegrees = 30.0f;
     constexpr float HairTwistLimitDegrees = 18.0f;
-    constexpr float HairAngularDriveStiffness = 28.0f;
-    constexpr float HairAngularDriveDamping = 6.0f;
+    constexpr float HairAngularDriveStiffness = 30.0f;
+    constexpr float HairAngularDriveDamping = 8.5f;
+    constexpr float HairProjectionLinearToleranceCm = 2.0f;
+    constexpr float HairProjectionAngularToleranceDeg = 15.0f;
+    constexpr float HairMaxStretchAllowanceCm = 1.5f;
     constexpr float HairSoftLimitStiffness = 45.0f;
     constexpr float HairSoftLimitDamping = 9.0f;
     constexpr float DynamicSwingLimitDegrees = 32.0f;
@@ -73,30 +80,35 @@ FTransform UCharacterFunctionLibrary::GetBoneDeltaTransform(const USkeletalMesh 
     return Transform.ContainsNaN() ? FTransform::Identity : Transform;
 }
 
-// Secondary motion is driven exclusively by Chaos. Canonical hairRoot/dynRoot names are preferred,
-// but glTF skeletons may carry normalized or hair-like top-level names. Root discovery therefore
-// mirrors the older working secondary-physics path instead of silently disabling hair simulation.
+// Hair belongs exclusively to the animation solver; dynRoot chains use Chaos.
+// Both paths share the same hair classification, including imported namespaces,
+// so full ragdoll never reclaims a strand owned by animation.
 namespace SecondaryMotionRouting
 {
-    static FString NormalizeSecondaryBoneName(const FName BoneName)
-    {
-        FString Name = BoneName.ToString().ToLower();
-        Name.ReplaceInline(TEXT("_"), TEXT(""));
-        Name.ReplaceInline(TEXT("-"), TEXT(""));
-        Name.ReplaceInline(TEXT("."), TEXT(""));
-        Name.ReplaceInline(TEXT(" "), TEXT(""));
-        Name.ReplaceInline(TEXT(":"), TEXT(""));
-        return Name;
-    }
-
     static bool IsHairLikeBoneName(const FName BoneName)
     {
-        const FString Name = NormalizeSecondaryBoneName(BoneName);
-        return Name.Contains(TEXT("hair"))
-            || Name.Contains(TEXT("ponytail"))
-            || Name.Contains(TEXT("bang"))
-            || Name.Contains(TEXT("fringe"))
-            || Name.Contains(TEXT("ahoge"));
+        return HairBonePolicy::IsHairLike(BoneName);
+    }
+
+    // Facial, eye, and cosmetic attachment bones must stay rigidly attached to their parent
+    // head/skull bone during full ragdoll instead of simulating as loose rigid bodies.
+    static bool IsFacialOrEyeBoneName(const FName BoneName)
+    {
+        const HairBonePolicy::FNormalizedName Name(BoneName);
+        return Name.Contains(TEXT("eye"))
+            || Name.Contains(TEXT("pupil"))
+            || Name.Contains(TEXT("iris"))
+            || Name.Contains(TEXT("brow"))
+            || Name.Contains(TEXT("lash"))
+            || Name.Contains(TEXT("jaw"))
+            || Name.Contains(TEXT("mouth"))
+            || Name.Contains(TEXT("tongue"))
+            || Name.Contains(TEXT("tooth"))
+            || Name.Contains(TEXT("teeth"))
+            || Name.Contains(TEXT("lip"))
+            || Name.Contains(TEXT("cheek"))
+            || Name.Contains(TEXT("nose"))
+            || Name.Contains(TEXT("facial"));
     }
 
     static bool MatchesCanonicalRoot(const FName BoneName, const TCHAR* CanonicalRoot)
@@ -105,15 +117,9 @@ namespace SecondaryMotionRouting
         {
             return true;
         }
-        const FString Bone = NormalizeSecondaryBoneName(BoneName);
-        const FString Canonical = NormalizeSecondaryBoneName(FName(CanonicalRoot));
-        return Bone == Canonical || Bone.EndsWith(Canonical, ESearchCase::CaseSensitive);
-    }
-
-    static bool IsSecondaryRoot(const FName BoneName)
-    {
-        return MatchesCanonicalRoot(BoneName, BONE_HAIR_ROOT)
-            || MatchesCanonicalRoot(BoneName, BONE_DYN_ROOT);
+        const HairBonePolicy::FNormalizedName Bone(BoneName);
+        const HairBonePolicy::FNormalizedName Canonical{FName(CanonicalRoot)};
+        return Bone.EndsWith(Canonical.GetData());
     }
 
     static bool IsBoneInSubtree(const USkeletalMeshComponent& SkeletalMesh, FName BoneName, const FName RootBone)
@@ -239,7 +245,8 @@ namespace SecondaryMotionRouting
     {
         for (int32 Depth = 0; Depth < SkeletalMesh.GetNumBones() && BoneName != NAME_None; ++Depth)
         {
-            if (MatchesCanonicalRoot(BoneName, BONE_HAIR_ROOT) || IsHairLikeBoneName(BoneName))
+            // A normalized hairRoot already contains "hair". Do not normalize it twice.
+            if (IsHairLikeBoneName(BoneName))
             {
                 return true;
             }
@@ -261,7 +268,9 @@ namespace SecondaryMotionRouting
         const int32 MaxDepth = FMath::Max(1, SkeletalMesh.GetNumBones());
         for (int32 Depth = 0; Depth < MaxDepth && CurrentBone != NAME_None; ++Depth)
         {
-            if (IsSecondaryRoot(CurrentBone) || IsHairLikeBoneName(CurrentBone))
+            // One conversion per ancestor; no persistent cache can outlive a mesh replacement.
+            const HairBonePolicy::FNormalizedName Name(CurrentBone);
+            if (Name.EndsWith(TEXT("dynroot")) || HairBonePolicy::IsHairLike(Name))
             {
                 return true;
             }
@@ -320,6 +329,15 @@ void UCharacterFunctionLibrary::ConfigureHairPhysics(USkeletalMeshComponent& Ske
         if (FConstraintInstance* Joint = SkeletalMesh.FindConstraintInstance(Definition.JointName))
         {
             if (!Joint->IsParentDominatesEnabled()) Joint->EnableParentDominates();
+            // Lock all three linear axes and enable Chaos projection so hair joints can pivot naturally
+            // without stretching behind the head during fast locomotion or async physics substeps.
+            Joint->SetLinearXLimit(LCM_Locked, 0.0f);
+            Joint->SetLinearYLimit(LCM_Locked, 0.0f);
+            Joint->SetLinearZLimit(LCM_Locked, 0.0f);
+            Joint->ProfileInstance.bEnableProjection = true;
+            Joint->ProfileInstance.ProjectionLinearTolerance = SecondaryPhysicsTuning::HairProjectionLinearToleranceCm;
+            Joint->ProfileInstance.ProjectionAngularTolerance = SecondaryPhysicsTuning::HairProjectionAngularToleranceDeg;
+            Joint->UpdateLinearLimit();
             // Preserve intentionally locked/free authored axes; tighten limited hair axes only.
             if (Joint->GetAngularSwing1Motion() == ACM_Limited
                 && Joint->GetAngularSwing1Limit() > SecondaryPhysicsTuning::HairSwingLimitDegrees)
@@ -436,16 +454,17 @@ void UCharacterFunctionLibrary::SetBodiesBelowPhysics(
     SkeletalMesh.bSkipKinematicUpdateWhenInterpolating = false;
     SkeletalMesh.bUpdateMeshWhenKinematic = false;
     SkeletalMesh.bUpdateJointsFromAnimation = false;
-    SkeletalMesh.SetTeleportDistanceThreshold(300.0f);
+    SkeletalMesh.SetTeleportDistanceThreshold(120.0f);
     SkeletalMesh.SetTeleportRotationThreshold(90.0f);
 
+    // The native critically damped solver in UCharacterAnimInstance owns visual hair.
+    // Keep hair bodies kinematic so Chaos does not overwrite or independently drive the
+    // same chain. Other body contacts and imported constraints still need runtime validation.
     TArray<FName> HairRoots;
     SecondaryMotionRouting::GatherHairPhysicsRoots(SkeletalMesh, HairRoots);
     for (const FName HairRoot : HairRoots)
     {
-        // A discovered strand is itself movable; only an explicit hairRoot is a holder.
-        const bool bIncludeRoot = !SecondaryMotionRouting::MatchesCanonicalRoot(HairRoot, BONE_HAIR_ROOT);
-        ConfigureBodyPhysics(SkeletalMesh, HairRoot, true, BONE_HAIR_ROOT_WEIGHT, bIncludeRoot);
+        ConfigureBodyPhysics(SkeletalMesh, HairRoot, false, 0.0f, true);
     }
 
     TArray<FName> DynRoots;
@@ -460,18 +479,18 @@ void UCharacterFunctionLibrary::SetBodiesBelowPhysics(
     if (bWakeSecondaryBodies)
     {
         int32 SimulatingSecondaryBodies = 0;
-        for (int32 BoneIndex = 0; BoneIndex < SkeletalMesh.GetNumBones(); ++BoneIndex)
+        for (const FBodyInstance* Body : SkeletalMesh.Bodies)
         {
-            const FName BoneName = SkeletalMesh.GetBoneName(BoneIndex);
-            const FBodyInstance* Body = SkeletalMesh.GetBodyInstance(BoneName);
-            if (Body && Body->IsInstanceSimulatingPhysics()
-                && SecondaryMotionRouting::IsSecondaryPhysicsBone(SkeletalMesh, BoneName))
+            if (Body && Body->IsValidBodyInstance() && Body->IsInstanceSimulatingPhysics()
+                && Body->InstanceBoneIndex >= 0 && Body->InstanceBoneIndex < SkeletalMesh.GetNumBones()
+                && SecondaryMotionRouting::IsSecondaryPhysicsBone(
+                    SkeletalMesh, SkeletalMesh.GetBoneName(Body->InstanceBoneIndex)))
             {
                 ++SimulatingSecondaryBodies;
             }
         }
 
-        if (!HairRoots.IsEmpty() || !DynRoots.IsEmpty())
+        if (SimulatingSecondaryBodies > 0)
         {
             // Initial activation/recovery gets one explicit wake. Periodic audits do not force wake,
             // so settled tips can still sleep instead of fluttering forever.
@@ -484,7 +503,7 @@ void UCharacterFunctionLibrary::SetBodiesBelowPhysics(
                 TEXT("Secondary physics activation: HairRoots=%d DynRoots=%d SimulatingBodies=%d Mesh=%s"),
                 HairRoots.Num(), DynRoots.Num(), SimulatingSecondaryBodies, *GetNameSafe(&SkeletalMesh));
         }
-        else
+        else if (!DynRoots.IsEmpty())
         {
             UE_LOG(LogTemp, Warning,
                 TEXT("Secondary physics activation found no simulating bodies. HairRoots=%d DynRoots=%d Mesh=%s"),
@@ -497,27 +516,14 @@ void UCharacterFunctionLibrary::PrepareHairForRagdoll(
     USkeletalMeshComponent &SkeletalMesh,
     const FVector &LinearVelocity)
 {
+    // Hair is animated by the native critically damped solver; keep hair bodies non-simulating
+    // even during full ragdoll so hair stays naturally attached to the ragdolling head without stretching.
     if (!ensureMsgf(IsInGameThread(), TEXT("PrepareHairForRagdoll must run on the game thread"))) return;
-    ConfigureHairPhysics(SkeletalMesh);
     TArray<FName> HairRoots;
     SecondaryMotionRouting::GatherHairPhysicsRoots(SkeletalMesh, HairRoots);
-    if (HairRoots.IsEmpty()) return;
-    const FVector SafeLinearVelocity = LinearVelocity.ContainsNaN() ? FVector::ZeroVector : LinearVelocity;
-    TSet<FBodyInstance*> PreparedBodies;
-    PreparedBodies.Reserve(HairRoots.Num() * 4);
-    for (int32 BoneIndex = 0; BoneIndex < SkeletalMesh.GetNumBones(); ++BoneIndex)
+    for (const FName HairRoot : HairRoots)
     {
-        const FName BoneName = SkeletalMesh.GetBoneName(BoneIndex);
-        const bool bHairBone = HairRoots.ContainsByPredicate([&SkeletalMesh, BoneName](const FName HairRoot)
-        {
-            return SecondaryMotionRouting::IsBoneInSubtree(SkeletalMesh, BoneName, HairRoot);
-        });
-        if (!bHairBone) continue;
-        FBodyInstance* Body = SkeletalMesh.GetBodyInstance(BoneName);
-        if (!Body || !Body->IsValidBodyInstance() || !Body->IsInstanceSimulatingPhysics() || PreparedBodies.Contains(Body)) continue;
-        PreparedBodies.Add(Body);
-        Body->SetLinearVelocity(SafeLinearVelocity, false, true);
-        SkeletalMesh.SetPhysicsAngularVelocityInRadians(FVector::ZeroVector, false, BoneName);
+        ConfigureBodyPhysics(SkeletalMesh, HairRoot, false, 0.0f, true);
     }
 }
 
@@ -531,70 +537,43 @@ void UCharacterFunctionLibrary::StabilizeSecondaryPhysicsBodies(
     const FVector &ReferenceLinearVelocity,
     const float DeltaSeconds)
 {
+    // Visual hair motion is solved inside UCharacterAnimInstance's critically damped proxy.
+    // Only clamp non-hair dynRoot Chaos bodies here if any are simulating.
     if (!IsInGameThread() || SkeletalMesh.Bodies.IsEmpty())
     {
         return;
     }
-
-    const FVector SafeRefVel = ReferenceLinearVelocity.ContainsNaN() ? FVector::ZeroVector : ReferenceLinearVelocity;
-    const double RefSpeedSq = SafeRefVel.SizeSquared();
+    const FVector SafeRefVel = ReferenceLinearVelocity.ContainsNaN()
+        ? FVector::ZeroVector
+        : ReferenceLinearVelocity.GetClampedToMaxSize(12000.0);
     const double MaxRelSpeed = SecondaryPhysicsTuning::HairMaxRelativeLinearSpeedCmPerSec;
     const double MaxRelSpeedSq = MaxRelSpeed * MaxRelSpeed;
-    const double MaxAngRad = FMath::DegreesToRadians(SecondaryPhysicsTuning::HairMaxAngularVelocityDeg);
-    const double MaxAngRadSq = MaxAngRad * MaxAngRad;
-
-    // During high-speed locomotion (sprint, flying, vehicle, rapid camera/turn bursts), gently blend
-    // secondary bodies into the character's velocity frame so hair streams smoothly instead of snapping.
-    const float HighSpeedBlendAlpha = (RefSpeedSq > 360000.0 && DeltaSeconds > 0.0f) // > 600 cm/s
-        ? FMath::Clamp(DeltaSeconds * 10.0f, 0.0f, 0.55f)
-        : 0.0f;
-
     for (FBodyInstance* Body : SkeletalMesh.Bodies)
     {
         if (!Body || !Body->IsValidBodyInstance() || !Body->IsInstanceSimulatingPhysics())
         {
             continue;
         }
-
-        FVector Vel = Body->GetUnrealWorldVelocity();
-        bool bDirtyVel = false;
+        const FName BoneName = (Body->InstanceBoneIndex != INDEX_NONE) ? SkeletalMesh.GetBoneName(Body->InstanceBoneIndex) : NAME_None;
+        if (SecondaryMotionRouting::IsHairPhysicsBone(SkeletalMesh, BoneName))
+        {
+            // Ensure hair never accidentally simulates in Chaos.
+            Body->SetInstanceSimulatePhysics(false, true, true);
+            Body->PhysicsBlendWeight = 0.0f;
+            continue;
+        }
+        const FVector Vel = Body->GetUnrealWorldVelocity();
         if (Vel.ContainsNaN())
         {
-            Vel = SafeRefVel;
-            bDirtyVel = true;
+            Body->SetLinearVelocity(SafeRefVel, false, false);
         }
         else
         {
-            if (HighSpeedBlendAlpha > 0.0f)
-            {
-                Vel = FMath::Lerp(Vel, SafeRefVel, HighSpeedBlendAlpha);
-                bDirtyVel = true;
-            }
             const FVector RelVel = Vel - SafeRefVel;
-            const double RelSpeedSq = RelVel.SizeSquared();
-            if (RelSpeedSq > MaxRelSpeedSq)
+            const double RelSq = RelVel.SizeSquared();
+            if (RelSq > MaxRelSpeedSq)
             {
-                const double Scale = MaxRelSpeed / FMath::Sqrt(RelSpeedSq);
-                Vel = SafeRefVel + RelVel * Scale;
-                bDirtyVel = true;
-            }
-        }
-        if (bDirtyVel)
-        {
-            Body->SetLinearVelocity(Vel, false, false);
-        }
-
-        FVector AngVel = Body->GetUnrealWorldAngularVelocityInRadians();
-        if (AngVel.ContainsNaN())
-        {
-            Body->SetAngularVelocityInRadians(FVector::ZeroVector, false, false);
-        }
-        else
-        {
-            const double AngSq = AngVel.SizeSquared();
-            if (AngSq > MaxAngRadSq)
-            {
-                Body->SetAngularVelocityInRadians(AngVel * (MaxAngRad / FMath::Sqrt(AngSq)), false, false);
+                Body->SetLinearVelocity(SafeRefVel + RelVel * (MaxRelSpeed / FMath::Sqrt(RelSq)), false, false);
             }
         }
     }
@@ -602,6 +581,18 @@ void UCharacterFunctionLibrary::StabilizeSecondaryPhysicsBodies(
 
 void UCharacterFunctionLibrary::DisableRagdollPhysicsButKeepSecondary(USkeletalMeshComponent &SkeletalMesh)
 {
+    // Release Euphoria active-ragdoll angular drives on non-secondary joints before returning to animation.
+    for (FConstraintInstance* Joint : SkeletalMesh.Constraints)
+    {
+        if (!Joint || SecondaryMotionRouting::IsSecondaryPhysicsBone(SkeletalMesh, Joint->ConstraintBone1))
+        {
+            continue;
+        }
+        Joint->SetOrientationDriveSLERP(false);
+        Joint->SetAngularVelocityDriveSLERP(false);
+        Joint->SetAngularDriveParams(0.0f, 0.0f, 0.0f);
+    }
+
     SkeletalMesh.SetAllBodiesPhysicsBlendWeight(0.0f);
     SkeletalMesh.SetAllBodiesSimulatePhysics(false);
     SkeletalMesh.SetSimulatePhysics(false);
@@ -611,15 +602,19 @@ void UCharacterFunctionLibrary::DisableRagdollPhysicsButKeepSecondary(USkeletalM
 bool UCharacterFunctionLibrary::HasNonSecondarySimulatingPhysicsBodies(USkeletalMeshComponent &SkeletalMesh)
 {
     const int32 BoneCount = SkeletalMesh.GetNumBones();
-    for (int32 BoneIndex = 0; BoneIndex < BoneCount; ++BoneIndex)
+    // Physics assets normally have far fewer bodies than the render skeleton has
+    // bones. Audit only live bodies instead of a name/hash lookup for every bone.
+    for (const FBodyInstance* BodyInstance : SkeletalMesh.Bodies)
     {
-        const FName BoneName = SkeletalMesh.GetBoneName(BoneIndex);
-        const FBodyInstance* BodyInstance = SkeletalMesh.GetBodyInstance(BoneName);
-        if (!BodyInstance || !BodyInstance->IsInstanceSimulatingPhysics())
+        if (!BodyInstance || !BodyInstance->IsValidBodyInstance() || !BodyInstance->IsInstanceSimulatingPhysics())
         {
             continue;
         }
 
+        const int32 BoneIndex = BodyInstance->InstanceBoneIndex;
+        // A stale/malformed index cannot be classified as a safe secondary body.
+        if (BoneIndex < 0 || BoneIndex >= BoneCount) return true;
+        const FName BoneName = SkeletalMesh.GetBoneName(BoneIndex);
         if (!SecondaryMotionRouting::IsSecondaryPhysicsBone(SkeletalMesh, BoneName))
         {
             return true;
@@ -653,6 +648,440 @@ void UCharacterFunctionLibrary::BlendRagdoll(USkeletalMeshComponent &SkeletalMes
     SkeletalMesh.SetAllBodiesSimulatePhysics(true);
     SkeletalMesh.SetAllBodiesPhysicsBlendWeight(FMath::Clamp(Weight, 0.0f, 1.0f));
     SkeletalMesh.SetEnableGravityOnAllBodiesBelow(true, NAME_None, true);
+
+    const UPhysicsSettings* PhysSettings = UPhysicsSettings::Get();
+    const bool bAsyncPhysics = PhysSettings && PhysSettings->bTickPhysicsAsync;
+
+    // Keep hair & facial/eye bones strictly non-simulating and physics-disabled during full ragdoll
+    // so a kinematic secondary body can never act as a mid-air anchor pinning the skeleton via constraints.
+    for (FBodyInstance* Body : SkeletalMesh.Bodies)
+    {
+        if (!Body || !Body->IsValidBodyInstance())
+        {
+            continue;
+        }
+        const FName BoneName = (Body->InstanceBoneIndex != INDEX_NONE)
+            ? SkeletalMesh.GetBoneName(Body->InstanceBoneIndex)
+            : NAME_None;
+        if (SecondaryMotionRouting::IsSecondaryPhysicsBone(SkeletalMesh, BoneName)
+            || SecondaryMotionRouting::IsFacialOrEyeBoneName(BoneName))
+        {
+            if (Body->IsInstanceSimulatingPhysics())
+            {
+                Body->SetInstanceSimulatePhysics(false, true, true);
+            }
+            Body->PhysicsBlendWeight = 0.0f;
+            Body->SetEnableGravity(false);
+            Body->SetResponseToAllChannels(ECR_Ignore);
+            Body->SetPhysicsDisabled(true);
+            continue;
+        }
+        Body->SetPhysicsDisabled(false);
+        if (!Body->IsInstanceSimulatingPhysics())
+        {
+            Body->SetInstanceSimulatePhysics(true, true, true);
+        }
+        Body->SetEnableGravity(true);
+        Body->SetUseCCD(true);
+        Body->SetMaxDepenetrationVelocity(bAsyncPhysics ? 240.0f : 360.0f);
+        Body->SetMaxAngularVelocityInRadians(FMath::DegreesToRadians(bAsyncPhysics ? 480.0f : 600.0f), false, true);
+        // Balanced native damping: low enough for crisp gravity falls, stable for async Chaos solver.
+        Body->LinearDamping = 0.04f;
+        Body->AngularDamping = bAsyncPhysics ? 1.45f : 1.15f;
+        Body->UpdateDampingProperties();
+        Body->WakeInstance();
+    }
+
+    // Enable Chaos constraint projection on all ragdoll joints so Async Physics never dislocates limbs.
+    for (FConstraintInstance* Joint : SkeletalMesh.Constraints)
+    {
+        if (!Joint || SecondaryMotionRouting::IsSecondaryPhysicsBone(SkeletalMesh, Joint->ConstraintBone1))
+        {
+            continue;
+        }
+        Joint->ProfileInstance.bEnableProjection = true;
+        Joint->ProfileInstance.ProjectionLinearTolerance = 1.5f;
+        Joint->ProfileInstance.ProjectionAngularTolerance = 12.0f;
+    }
+
+    SkeletalMesh.WakeAllRigidBodies();
+}
+
+void UCharacterFunctionLibrary::UpdateEuphoriaActiveRagdoll(
+    USkeletalMeshComponent &SkeletalMesh,
+    const FVector &GravityUp,
+    const float VitalityAlpha,
+    const float DeltaSeconds,
+    FEuphoriaRagdollState* InOutState)
+{
+    if (!IsInGameThread() || SkeletalMesh.Constraints.IsEmpty() || !FMath::IsFinite(DeltaSeconds) || DeltaSeconds <= 0.0f)
+    {
+        return;
+    }
+
+    const float SafeDelta = FMath::Clamp(DeltaSeconds, 0.001f, 0.05f);
+    const FVector SafeUp = (GravityUp.ContainsNaN() || GravityUp.IsNearlyZero())
+        ? FVector::UpVector
+        : GravityUp.GetSafeNormal();
+    const float RequestedVitality = FMath::Clamp(FMath::IsFinite(VitalityAlpha) ? VitalityAlpha : 0.75f, 0.0f, 1.0f);
+
+    const UPhysicsSettings* PhysSettings = UPhysicsSettings::Get();
+    const bool bAsyncPhysics = PhysSettings && PhysSettings->bTickPhysicsAsync;
+
+    // Sample true core torso/pelvis bodies (not arbitrary distal limbs) so arm/leg spin cannot
+    // falsely keep airborne bracing active while the character is already resting on the ground.
+    FVector CoreVel = FVector::ZeroVector;
+    int32 CoreSamples = 0;
+    FVector FallbackVel = FVector::ZeroVector;
+    int32 FallbackSamples = 0;
+
+    auto IsCoreTorsoBone = [](const FName BoneName) -> bool
+    {
+        if (BoneName == NAME_None)
+        {
+            return false;
+        }
+        // The numeric FName suffix also needs space; never truncate a classification key.
+        TCHAR NameBuf[FName::StringBufferSize];
+        BoneName.ToString(NameBuf);
+        return FCString::Stristr(NameBuf, TEXT("hip")) != nullptr
+            || FCString::Stristr(NameBuf, TEXT("pelvis")) != nullptr
+            || FCString::Stristr(NameBuf, TEXT("spine")) != nullptr
+            || FCString::Stristr(NameBuf, TEXT("chest")) != nullptr
+            || FCString::Stristr(NameBuf, TEXT("torso")) != nullptr
+            || FCString::Stristr(NameBuf, TEXT("waist")) != nullptr;
+    };
+
+    for (FBodyInstance* Body : SkeletalMesh.Bodies)
+    {
+        if (!Body || !Body->IsValidBodyInstance() || !Body->IsInstanceSimulatingPhysics())
+        {
+            continue;
+        }
+        const FVector Vel = Body->GetUnrealWorldVelocity();
+        const bool bInvalidLinearVelocity = Vel.ContainsNaN() || Vel.SizeSquared() > FMath::Square(12000.0);
+        if (bInvalidLinearVelocity)
+        {
+            Body->SetLinearVelocity(Vel.ContainsNaN() ? FVector::ZeroVector : Vel.GetClampedToMaxSize(12000.0), false, false);
+        }
+        // Repair both channels in the same frame. A bad linear velocity must not skip the
+        // angular NaN guard, especially when both came from the same unstable solver step.
+        const FVector AngVel = Body->GetUnrealWorldAngularVelocityInRadians();
+        if (AngVel.ContainsNaN())
+        {
+            Body->SetAngularVelocityInRadians(FVector::ZeroVector, false, false);
+        }
+        else if (!bAsyncPhysics && AngVel.SizeSquared() > 144.0) // > 12 rad/s
+        {
+            Body->SetAngularVelocityInRadians(AngVel.GetClampedToMaxSize(12.0), false, false);
+        }
+
+        if (bInvalidLinearVelocity) continue; // Do not feed a stale corrected sample into bracing.
+
+        const FName BoneName = (Body->InstanceBoneIndex != INDEX_NONE)
+            ? SkeletalMesh.GetBoneName(Body->InstanceBoneIndex)
+            : NAME_None;
+        if (IsCoreTorsoBone(BoneName))
+        {
+            CoreVel += Vel;
+            ++CoreSamples;
+        }
+        FallbackVel += Vel;
+        ++FallbackSamples;
+    }
+
+    if (CoreSamples > 0)
+    {
+        CoreVel /= static_cast<double>(CoreSamples);
+    }
+    else if (FallbackSamples > 0)
+    {
+        CoreVel = FallbackVel / static_cast<double>(FallbackSamples);
+    }
+
+    const float CoreSpeed = static_cast<float>(CoreVel.Size());
+    const float CoreVertSpeed = static_cast<float>(FMath::Abs(FVector::DotProduct(CoreVel, SafeUp)));
+
+    // Continuous airborne/ground blend with exponential smoothing (no discontinuous threshold snaps).
+    const float VerticalAirFactor = FMath::Clamp((CoreVertSpeed - 65.0f) / 260.0f, 0.0f, 1.0f);
+    const float TotalSpeedAirFactor = FMath::Clamp((CoreSpeed - 150.0f) / 380.0f, 0.0f, 1.0f);
+    const float TargetAirborneAlpha = FMath::Clamp(FMath::Max(VerticalAirFactor, TotalSpeedAirFactor * 0.80f), 0.0f, 1.0f);
+
+    // Planar ground-sliding friction engages ONLY when nearly horizontal & sliding on ground (CoreVertSpeed < 40 cm/s).
+    const float HorizontalSlideWeight = 1.0f - FMath::Clamp((CoreVertSpeed - 15.0f) / 30.0f, 0.0f, 1.0f);
+    const float AsyncDragScale = bAsyncPhysics ? 0.65f : 1.0f;
+    const float TargetPlanarDrag = FMath::Lerp(1.35f, 0.65f, FMath::Clamp(CoreSpeed / 900.0f, 0.0f, 1.0f))
+        * HorizontalSlideWeight * AsyncDragScale;
+
+    FEuphoriaRagdollState LocalFallbackState;
+    FEuphoriaRagdollState& State = InOutState ? *InOutState : LocalFallbackState;
+    if (!State.bInitialized)
+    {
+        State.bInitialized = true;
+        State.ActiveTime = 0.0f;
+        State.MotionPhase = static_cast<float>(GetTypeHash(SkeletalMesh.GetOwner()) & 0xFF) * 0.025f;
+        State.SmoothedAirborneAlpha = TargetAirborneAlpha;
+        State.SmoothedGroundDragScale = TargetPlanarDrag;
+        State.SmoothedVitality = RequestedVitality;
+    }
+    else
+    {
+        State.ActiveTime += SafeDelta;
+        State.SmoothedAirborneAlpha = FMath::FInterpTo(State.SmoothedAirborneAlpha, TargetAirborneAlpha, SafeDelta, 6.0f);
+        State.SmoothedGroundDragScale = FMath::FInterpTo(State.SmoothedGroundDragScale, TargetPlanarDrag, SafeDelta, 6.5f);
+        State.SmoothedVitality = FMath::FInterpTo(State.SmoothedVitality, RequestedVitality, SafeDelta, 3.0f);
+    }
+
+    // Increment phase monotonically with lively, natural Euphoria panic-flailing cadence (~1.15-1.85 Hz).
+    // Monotonic integration guarantees zero phase-jump spasms even at huge WorldTime or sudden bounces.
+    const float SmoothCadenceRadPerSec = FMath::Lerp(11.0f, 17.5f, State.SmoothedAirborneAlpha);
+    State.MotionPhase = FMath::Fmod(State.MotionPhase + SmoothCadenceRadPerSec * SafeDelta, UE_TWO_PI * 100.0f);
+
+    // Physically realistic aerodynamic quadratic drag + ground sliding friction:
+    // - Quadratic horizontal aero drag (-k * |v_h| * v_h) strongly decelerates high-speed launches
+    //   (e.g. bailing from a fast car) without ever making low-speed ledge falls float.
+    // - Vertical aero drag activates ONLY above 1150 cm/s (realistic terminal velocity ~2800 cm/s)
+    //   so normal gravity falls stay 100% crisp.
+    // - Linear planar friction slows ground sliding smoothly to a stop.
+    // Real-world sea-level air drag for a human body: a_drag = -(0.5 * rho * Cd * A / m) * |v| * v
+    // rho = 1.225 kg/m^3, Cd ~= 1.0, A ~= 0.65 m^2, m ~= 65 kg => k ~= 0.000061 cm^-1 (terminal velocity ~40-45 m/s).
+    const float HorizQuadCoeff = 0.000085f * AsyncDragScale;
+    const float VertQuadCoeff = 0.000055f * AsyncDragScale;
+    for (FBodyInstance* Body : SkeletalMesh.Bodies)
+    {
+        if (!Body || !Body->IsValidBodyInstance() || !Body->IsInstanceSimulatingPhysics())
+        {
+            continue;
+        }
+        const FVector Vel = Body->GetUnrealWorldVelocity();
+        if (Vel.ContainsNaN() || Vel.SizeSquared() <= 25.0)
+        {
+            continue;
+        }
+        const double VertComp = FVector::DotProduct(Vel, SafeUp);
+        const FVector PlanarVel = Vel - SafeUp * VertComp;
+        const double PlanarSpeed = PlanarVel.Size();
+
+        FVector TotalDragAccel = FVector::ZeroVector;
+        if (PlanarSpeed > 5.0)
+        {
+            const double LinearSlide = static_cast<double>(State.SmoothedGroundDragScale);
+            const double QuadAero = static_cast<double>(HorizQuadCoeff) * PlanarSpeed;
+            TotalDragAccel -= PlanarVel * (LinearSlide + QuadAero);
+        }
+        const double AbsVertSpeed = FMath::Abs(VertComp);
+        if (AbsVertSpeed > 150.0)
+        {
+            const double VertDragMag = static_cast<double>(VertQuadCoeff) * AbsVertSpeed * AbsVertSpeed;
+            TotalDragAccel -= SafeUp * (FMath::Sign(VertComp) * VertDragMag);
+        }
+
+        if (TotalDragAccel.SizeSquared() > 1.0)
+        {
+            Body->AddForce(TotalDragAccel.GetClampedToMaxSize(2400.0), false, true);
+        }
+    }
+
+    // Soft skeleton-independent lateral separation between left & right legs so they never scissor into an X.
+    TArray<FBodyInstance*, TInlineAllocator<4>> LeftLegBodies;
+    TArray<FBodyInstance*, TInlineAllocator<4>> RightLegBodies;
+    for (FBodyInstance* Body : SkeletalMesh.Bodies)
+    {
+        if (!Body || !Body->IsValidBodyInstance() || !Body->IsInstanceSimulatingPhysics()) continue;
+        TCHAR LegBuf[FName::StringBufferSize];
+        const int32 LegLen = Body->GetBodySetup() ? Body->GetBodySetup()->BoneName.ToString(LegBuf) : 0;
+        if (LegLen <= 0) continue;
+        const bool bIsLeg = FCString::Stristr(LegBuf, TEXT("thigh")) != nullptr
+            || FCString::Stristr(LegBuf, TEXT("upleg")) != nullptr
+            || FCString::Stristr(LegBuf, TEXT("calf")) != nullptr
+            || FCString::Stristr(LegBuf, TEXT("shin")) != nullptr
+            || FCString::Stristr(LegBuf, TEXT("lowerleg")) != nullptr
+            || FCString::Stristr(LegBuf, TEXT("foot")) != nullptr;
+        if (!bIsLeg) continue;
+        const bool bRight = FCString::Stristr(LegBuf, TEXT("right")) != nullptr
+            || (LegLen >= 2 && (LegBuf[LegLen - 2] == TEXT('_') || LegBuf[LegLen - 2] == TEXT('.'))
+                && (LegBuf[LegLen - 1] == TEXT('r') || LegBuf[LegLen - 1] == TEXT('R')));
+        if (bRight) RightLegBodies.Add(Body); else LeftLegBodies.Add(Body);
+    }
+    for (FBodyInstance* LeftBody : LeftLegBodies)
+    {
+        const FVector LPos = LeftBody->GetUnrealWorldTransform().GetLocation();
+        for (FBodyInstance* RightBody : RightLegBodies)
+        {
+            const FVector RPos = RightBody->GetUnrealWorldTransform().GetLocation();
+            const FVector Diff = RPos - LPos;
+            const double DistSq = Diff.SizeSquared();
+            constexpr double MinLegSepCm = 26.0;
+            if (DistSq > 1.0 && DistSq < MinLegSepCm * MinLegSepCm)
+            {
+                const double Dist = FMath::Sqrt(DistSq);
+                const FVector Dir = Diff / Dist;
+                const double PushAccel = ((MinLegSepCm - Dist) / MinLegSepCm) * 1800.0;
+                RightBody->AddForce(Dir * PushAccel, false, true);
+                LeftBody->AddForce(-Dir * PushAccel, false, true);
+            }
+        }
+    }
+
+    // Expressive Euphoria activity envelope: lively arm windmilling & leg bicycling while flying/falling,
+    // relaxing smoothly into a natural bent anatomical pose once sliding/resting on the ground.
+    const float TimeRelaxFactor = FMath::Lerp(1.0f, 0.58f, FMath::Clamp((State.ActiveTime - 3.5f) / 4.5f, 0.0f, 1.0f));
+    const float MotionActivity = FMath::Clamp((CoreSpeed - 40.0f) / 240.0f, 0.0f, 1.0f);
+    const float FlailAlpha = State.SmoothedAirborneAlpha * TimeRelaxFactor;
+    const float ToneScale = State.SmoothedVitality
+        * FMath::Lerp(0.24f, 1.45f, FMath::Max(FlailAlpha, MotionActivity * 0.48f * TimeRelaxFactor));
+    const float PhaseBase = State.MotionPhase;
+
+    // Clamp target angles inside each joint's authored limits (with 12% safety margin) so SLERP
+    // drives express full natural arm windmilling and knee bends without fighting hard limits.
+    auto MakeLimitSafeTarget = [](const FConstraintInstance* Joint, const float PitchDeg, const float YawDeg, const float RollDeg) -> FQuat
+    {
+        if (!Joint)
+        {
+            return FQuat::Identity;
+        }
+        const auto ClampToMotion = [](const float AngleDeg, const EAngularConstraintMotion Motion, const float LimitDeg) -> float
+        {
+            if (Motion == ACM_Locked)
+            {
+                return 0.0f;
+            }
+            if (Motion == ACM_Limited)
+            {
+                const float SafeBound = FMath::Max(0.0f, LimitDeg * 0.88f);
+                return FMath::Clamp(AngleDeg, -SafeBound, SafeBound);
+            }
+            return FMath::Clamp(AngleDeg, -72.0f, 72.0f);
+        };
+
+        const float SafePitch = ClampToMotion(PitchDeg, Joint->GetAngularSwing2Motion(), Joint->GetAngularSwing2Limit());
+        const float SafeYaw = ClampToMotion(YawDeg, Joint->GetAngularSwing1Motion(), Joint->GetAngularSwing1Limit());
+        const float SafeRoll = ClampToMotion(RollDeg, Joint->GetAngularTwistMotion(), Joint->GetAngularTwistLimit());
+        const FQuat Result = FRotator(SafePitch, SafeYaw, SafeRoll).Quaternion().GetNormalized();
+        return Result.ContainsNaN() ? FQuat::Identity : Result;
+    };
+
+    for (FConstraintInstance* Joint : SkeletalMesh.Constraints)
+    {
+        if (!Joint || SecondaryMotionRouting::IsSecondaryPhysicsBone(SkeletalMesh, Joint->ConstraintBone1))
+        {
+            continue;
+        }
+
+        // ToString's length excludes '\0'; StringBufferSize also preserves numeric suffixes.
+        TCHAR BoneBuf[FName::StringBufferSize];
+        const int32 BoneLen = Joint->ConstraintBone1.ToString(BoneBuf);
+        const bool bRightSide = FCString::Stristr(BoneBuf, TEXT("right")) != nullptr
+            || (BoneLen >= 2 && (BoneBuf[BoneLen - 2] == TEXT('_') || BoneBuf[BoneLen - 2] == TEXT('.'))
+                && (BoneBuf[BoneLen - 1] == TEXT('r') || BoneBuf[BoneLen - 1] == TEXT('R')));
+        const float SidePhase = bRightSide ? PI : 0.0f;
+        const float SideSign = bRightSide ? 1.0f : -1.0f;
+        // Organic secondary harmonic prevents robotic metronomic symmetry.
+        const float OrganicWave = 0.24f * FMath::Sin(PhaseBase * 0.47f + SidePhase * 0.65f);
+
+        float BaseStiffness = 0.0f;
+        float BaseDamping = 2.2f;
+        float BaseForceLimit = 80.0f;
+        float TargetPitch = 0.0f;
+        float TargetYaw = 0.0f;
+        float TargetRoll = 0.0f;
+
+        if (FCString::Stristr(BoneBuf, TEXT("head")) != nullptr || FCString::Stristr(BoneBuf, TEXT("neck")) != nullptr)
+        {
+            // Reactive anti-whiplash chin tuck & natural look-around while tumbling.
+            BaseStiffness = 28.0f;
+            BaseDamping = 5.0f;
+            BaseForceLimit = 360.0f;
+            TargetPitch = (-12.0f + 12.0f * FMath::Sin(PhaseBase * 0.68f)) * FlailAlpha;
+            TargetYaw = (16.0f * FMath::Cos(PhaseBase * 0.54f)) * FlailAlpha;
+        }
+        else if (FCString::Stristr(BoneBuf, TEXT("spine")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("chest")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("torso")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("waist")) != nullptr)
+        {
+            // Expressive torso twist & protective curl while airborne.
+            BaseStiffness = 24.0f;
+            BaseDamping = 4.6f;
+            BaseForceLimit = 460.0f;
+            TargetPitch = (-12.0f + 14.0f * FMath::Sin(PhaseBase * 0.62f)) * FlailAlpha;
+            TargetYaw = (16.0f * FMath::Sin(PhaseBase * 0.70f)) * FlailAlpha;
+        }
+        else if (FCString::Stristr(BoneBuf, TEXT("forearm")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("lowerarm")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("elbow")) != nullptr)
+        {
+            // Lively protective elbow bend/extend during Euphoria arm windmilling.
+            BaseStiffness = 22.0f;
+            BaseDamping = 3.6f;
+            BaseForceLimit = 320.0f;
+            TargetPitch = (30.0f + 32.0f * (FMath::Sin(PhaseBase * 1.08f + SidePhase + 0.8f) + OrganicWave)) * FlailAlpha;
+        }
+        else if (FCString::Stristr(BoneBuf, TEXT("upperarm")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("shoulder")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("clavicle")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("arm")) != nullptr)
+        {
+            // Expressive out-of-phase Euphoria panic arm windmilling & ground-reaching.
+            BaseStiffness = 42.0f;
+            BaseDamping = 4.5f;
+            BaseForceLimit = 620.0f;
+            TargetPitch = (36.0f + 56.0f * (FMath::Sin(PhaseBase + SidePhase) + OrganicWave)) * FlailAlpha;
+            TargetRoll = (SideSign * (32.0f + 38.0f * FMath::Cos(PhaseBase * 0.92f + SidePhase))) * FlailAlpha;
+            TargetYaw = (SideSign * 30.0f * FMath::Sin(PhaseBase * 0.80f + SidePhase)) * FlailAlpha;
+        }
+        else if (FCString::Stristr(BoneBuf, TEXT("calf")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("shin")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("lowerleg")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("knee")) != nullptr)
+        {
+            // Expressive airborne bicycling/step-catch knee flexion + natural relaxed bend at rest.
+            BaseStiffness = 32.0f;
+            BaseDamping = 4.6f;
+            BaseForceLimit = 560.0f;
+            const float RestBend = bRightSide ? -32.0f : -20.0f;
+            const float AirBend = -54.0f - 36.0f * (FMath::Sin(PhaseBase * 1.08f + SidePhase + 0.6f) + OrganicWave * 0.85f);
+            TargetPitch = FMath::Lerp(RestBend, AirBend, FlailAlpha);
+        }
+        else if (FCString::Stristr(BoneBuf, TEXT("thigh")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("upleg")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("upperleg")) != nullptr
+            || FCString::Stristr(BoneBuf, TEXT("leg")) != nullptr)
+        {
+            // Pure sagittal-plane Euphoria airborne bicycling/kicking (zero Roll/Yaw adduction so legs never cross into an X).
+            BaseStiffness = 38.0f;
+            BaseDamping = 4.5f;
+            BaseForceLimit = 640.0f;
+            const float RestHipPitch = bRightSide ? 18.0f : 12.0f;
+            const float AirHipPitch = 40.0f + 56.0f * (FMath::Sin(PhaseBase * 1.12f + SidePhase + 1.3f) + OrganicWave * 0.85f);
+            TargetPitch = FMath::Lerp(RestHipPitch, AirHipPitch, FlailAlpha);
+            TargetRoll = 0.0f;
+            TargetYaw = 0.0f;
+        }
+
+        const bool bEnableOrientationDrive = (BaseStiffness > KINDA_SMALL_NUMBER) && (ToneScale >= 0.08f);
+        const bool bEnableVelocityDrive = (ToneScale >= 0.08f);
+        const FQuat TargetOrientation = bEnableOrientationDrive
+            ? MakeLimitSafeTarget(Joint, TargetPitch, TargetYaw, TargetRoll)
+            : FQuat::Identity;
+
+        Joint->SetAngularDriveMode(EAngularDriveMode::SLERP);
+        Joint->SetOrientationDriveSLERP(bEnableOrientationDrive);
+        Joint->SetAngularVelocityDriveSLERP(bEnableVelocityDrive);
+        if (bEnableVelocityDrive)
+        {
+            Joint->SetAngularDriveParams(
+                bEnableOrientationDrive ? (BaseStiffness * ToneScale) : 0.0f,
+                BaseDamping * 0.45f * ToneScale,
+                FMath::Max(35.0f, BaseForceLimit * ToneScale));
+        }
+        else
+        {
+            Joint->SetAngularDriveParams(0.0f, 0.0f, 0.0f);
+        }
+        Joint->SetAngularOrientationTarget(TargetOrientation);
+        Joint->SetAngularVelocityTarget(FVector::ZeroVector);
+    }
 }
 
 bool UCharacterFunctionLibrary::ValidateRagdollActivation(USkeletalMeshComponent& Mesh, FString& OutReason)
@@ -872,6 +1301,118 @@ void UCharacterFunctionLibrary::FinalizeRuntimePhysicsAsset(UPhysicsAsset *Physi
         PhysicsAsset->RefreshPhysicsAssetChange();
     }
 #endif
+}
+
+void UCharacterFunctionLibrary::RemoveHairPhysicsBodiesAndConstraints(
+    UPhysicsAsset *PhysicsAsset,
+    const USkeletalMesh *MeshAsset)
+{
+    if (!ensureMsgf(IsInGameThread(), TEXT("RemoveHairPhysicsBodiesAndConstraints must run on the game thread")))
+    {
+        return;
+    }
+    if (!IsValid(PhysicsAsset) || !IsValid(MeshAsset))
+    {
+        return;
+    }
+
+    const FReferenceSkeleton& RefSkeleton = MeshAsset->GetRefSkeleton();
+    const int32 NumBones = RefSkeleton.GetNum();
+    TArray<bool> IsHairBoneMask;
+    IsHairBoneMask.Init(false, NumBones);
+    for (int32 BoneIndex = 0; BoneIndex < NumBones; ++BoneIndex)
+    {
+        const FName BoneName = RefSkeleton.GetBoneName(BoneIndex);
+        const int32 ParentIndex = RefSkeleton.GetParentIndex(BoneIndex);
+        const bool bParentIsHair = (IsHairBoneMask.IsValidIndex(ParentIndex) && ParentIndex < BoneIndex && IsHairBoneMask[ParentIndex]);
+        IsHairBoneMask[BoneIndex] = bParentIsHair
+            || SecondaryMotionRouting::MatchesCanonicalRoot(BoneName, BONE_HAIR_ROOT)
+            || SecondaryMotionRouting::IsHairLikeBoneName(BoneName);
+    }
+
+    const auto IsHairBoneName = [&](const FName BoneName) -> bool
+    {
+        if (BoneName == NAME_None) return false;
+        if (SecondaryMotionRouting::IsFacialOrEyeBoneName(BoneName)) return true;
+        const int32 BoneIdx = RefSkeleton.FindBoneIndex(BoneName);
+        if (IsHairBoneMask.IsValidIndex(BoneIdx))
+        {
+            return IsHairBoneMask[BoneIdx];
+        }
+        return SecondaryMotionRouting::MatchesCanonicalRoot(BoneName, BONE_HAIR_ROOT)
+            || SecondaryMotionRouting::IsHairLikeBoneName(BoneName);
+    };
+
+    // Snapshot authored and sanitized collision exclusions by bone name BEFORE removing bodies
+    // shifts SkeletalBodySetups indices. Wiping CollisionDisableTable without remapping lets
+    // overlapping torso/limb colliders self-collide and fight Chaos joint projection.
+    TArray<TPair<FName, FName>> SurvivingDisabledPairs;
+    SurvivingDisabledPairs.Reserve(PhysicsAsset->CollisionDisableTable.Num());
+    for (const auto& Pair : PhysicsAsset->CollisionDisableTable)
+    {
+        const int32 A = Pair.Key.Indices[0];
+        const int32 B = Pair.Key.Indices[1];
+        if (PhysicsAsset->SkeletalBodySetups.IsValidIndex(A) && PhysicsAsset->SkeletalBodySetups.IsValidIndex(B)
+            && IsValid(PhysicsAsset->SkeletalBodySetups[A]) && IsValid(PhysicsAsset->SkeletalBodySetups[B]))
+        {
+            SurvivingDisabledPairs.Emplace(
+                PhysicsAsset->SkeletalBodySetups[A]->BoneName,
+                PhysicsAsset->SkeletalBodySetups[B]->BoneName);
+        }
+    }
+
+    bool bModified = false;
+    for (int32 Index = PhysicsAsset->ConstraintSetup.Num() - 1; Index >= 0; --Index)
+    {
+        const UPhysicsConstraintTemplate* Template = PhysicsAsset->ConstraintSetup[Index];
+        if (!IsValid(Template)
+            || IsHairBoneName(Template->DefaultInstance.ConstraintBone1)
+            || IsHairBoneName(Template->DefaultInstance.ConstraintBone2))
+        {
+            PhysicsAsset->ConstraintSetup.RemoveAt(Index);
+            bModified = true;
+        }
+    }
+
+    for (int32 Index = PhysicsAsset->SkeletalBodySetups.Num() - 1; Index >= 0; --Index)
+    {
+        const USkeletalBodySetup* Setup = PhysicsAsset->SkeletalBodySetups[Index];
+        if (!IsValid(Setup) || IsHairBoneName(Setup->BoneName))
+        {
+            PhysicsAsset->SkeletalBodySetups.RemoveAt(Index);
+            bModified = true;
+        }
+    }
+
+    if (bModified)
+    {
+        PhysicsAsset->CollisionDisableTable.Empty();
+        PhysicsAsset->UpdateBodySetupIndexMap();
+        PhysicsAsset->UpdateBoundsBodiesArray();
+
+        for (const TPair<FName, FName>& Pair : SurvivingDisabledPairs)
+        {
+            const int32 BodyA = PhysicsAsset->FindBodyIndex(Pair.Key);
+            const int32 BodyB = PhysicsAsset->FindBodyIndex(Pair.Value);
+            if (BodyA != INDEX_NONE && BodyB != INDEX_NONE && BodyA != BodyB)
+            {
+                PhysicsAsset->DisableCollision(BodyA, BodyB);
+            }
+        }
+        for (const UPhysicsConstraintTemplate* Constraint : PhysicsAsset->ConstraintSetup)
+        {
+            if (!IsValid(Constraint))
+            {
+                continue;
+            }
+            const int32 BodyA = PhysicsAsset->FindBodyIndex(Constraint->DefaultInstance.ConstraintBone1);
+            const int32 BodyB = PhysicsAsset->FindBodyIndex(Constraint->DefaultInstance.ConstraintBone2);
+            if (BodyA != INDEX_NONE && BodyB != INDEX_NONE && BodyA != BodyB)
+            {
+                PhysicsAsset->DisableCollision(BodyA, BodyB);
+            }
+        }
+    }
 }
 
 void UCharacterFunctionLibrary::SetupAllBodiesBelowCollidersAndConstraints(
@@ -1178,11 +1719,18 @@ void UCharacterFunctionLibrary::SetupAllBodiesBelowCollidersAndConstraints(
         DefaultInstance.JointName = ChildBoneName;
         DefaultInstance.ConstraintBone1 = ChildBoneName;
         DefaultInstance.ConstraintBone2 = ParentBoneName;
-        DefaultInstance.SetRefPosition(EConstraintFrame::Frame2, ChildToParentTransform.GetLocation());
+        const FVector SafeRefPos = ChildToParentTransform.GetLocation().ContainsNaN()
+            ? FVector::ZeroVector
+            : ChildToParentTransform.GetLocation();
+        FVector RefPriAxis = ChildToParentTransform.GetUnitAxis(EAxis::X).GetSafeNormal();
+        FVector RefSecAxis = ChildToParentTransform.GetUnitAxis(EAxis::Y).GetSafeNormal();
+        if (RefPriAxis.ContainsNaN() || RefPriAxis.IsNearlyZero()) RefPriAxis = FVector::ForwardVector;
+        if (RefSecAxis.ContainsNaN() || RefSecAxis.IsNearlyZero()) RefSecAxis = FVector::RightVector;
+        DefaultInstance.SetRefPosition(EConstraintFrame::Frame2, SafeRefPos);
         DefaultInstance.SetRefOrientation(
             EConstraintFrame::Frame2,
-            ChildToParentTransform.GetUnitAxis(EAxis::X),
-            ChildToParentTransform.GetUnitAxis(EAxis::Y));
+            RefPriAxis,
+            RefSecAxis);
 
         const float SwingLimitDegrees = bHairChain
             ? SecondaryPhysicsTuning::HairSwingLimitDegrees

@@ -9,6 +9,11 @@
  */
 
 #include "Character/CharacterAnimInstance.h"
+#include "Character/HairBonePolicy.h"
+#include "Character/HairSimulationMath.h"
+#include "PhysicsEngine/PhysicsAsset.h"
+#include "PhysicsEngine/SkeletalBodySetup.h"
+#include "PhysicsEngine/AggregateGeom.h"
 #include "Gravity/GravityFieldTypes.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "System/PhysicsHelper.h"
@@ -22,6 +27,7 @@
 #include "Animation/AnimInstanceProxy.h"
 #include "Animation/AnimNodeBase.h"
 #include "Animation/PoseSnapshot.h"
+#include "BonePose.h"
 #include "Engine/SkeletalMesh.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/BlendSpace.h"
@@ -33,59 +39,655 @@ namespace
     // Final output blending does not require an AnimBP snapshot node on the water branch.
     // PreEvaluate copies only value types on the game thread; Evaluate never reads UObjects
     // or the mutable named snapshot while animation runs on a worker.
+    // Visual hair is solved in the animation proxy with detached game-thread inputs.
+    // The final output remains LOCAL to its parent: Chaos may replace the body's world
+    // pose later in the frame, but must not replace these kinematic hair transforms.
+    // Length constraints and critically damped velocity avoid the old frame-rate-dependent
+    // positional spring (whose constraint corrections were recycled as Verlet velocity).
     class FCharacterRecoveryAnimProxy final : public FAnimInstanceProxy
     {
     public:
         explicit FCharacterRecoveryAnimProxy(UAnimInstance* Instance) : FAnimInstanceProxy(Instance) {}
 
     protected:
+        struct FHairAnimNode
+        {
+            int32 MeshBoneIndex = INDEX_NONE;
+            int32 ParentMeshBoneIndex = INDEX_NONE;
+            int32 ParentNodeIndex = INDEX_NONE; // Nearest simulated ancestor, or INDEX_NONE for a scalp anchor.
+            int32 ChainDepth = 0;
+            FVector SimPosWS = FVector::ZeroVector;
+            FVector VelocityWS = FVector::ZeroVector;
+            FTransform PreviousParentWS = FTransform::Identity;
+            FTransform SolvedBoneWS = FTransform::Identity;
+            int32 AnchorIndex = INDEX_NONE;
+            bool bSolvedThisEvaluation = false;
+            bool bInitialized = false;
+        };
+
+        // Only top-level chains require a game-thread ragdoll snapshot. Store these
+        // separately instead of allocating a redundant FTransform for every hair bone.
+        struct FHairAnchor
+        {
+            int32 MeshBoneIndex = INDEX_NONE;
+            FTransform RagdollWorld = FTransform::Identity;
+            bool bHasRagdollPose = false;
+        };
+
+        enum class EHairColliderShape : uint8
+        {
+            Sphere,
+            Capsule,
+            Box
+        };
+
+        struct FHairColliderPrimitive
+        {
+            int32 MeshBoneIndex = INDEX_NONE;
+            EHairColliderShape Shape = EHairColliderShape::Sphere;
+            FVector LocalOffset = FVector::ZeroVector;
+            FQuat LocalRotation = FQuat::Identity;
+            FVector LocalHalfExtents = FVector::ZeroVector;
+            float Radius = 10.0f;
+            FTransform RagdollBoneWS = FTransform::Identity;
+            bool bHasRagdollPose = false;
+        };
+
         virtual void PreEvaluateAnimation(UAnimInstance* Instance) override
         {
             FAnimInstanceProxy::PreEvaluateAnimation(Instance);
             check(IsInGameThread());
+
             SnapshotWeight = 0.0f;
+            bSimHairActive = false;
+
             AActor* Owner = IsValid(Instance) ? Instance->GetOwningActor() : nullptr;
             const UCharacterComponent* State = IsValid(Owner)
                 ? Owner->FindComponentByClass<UCharacterComponent>() : nullptr;
-            const float Weight = State ? State->GetRecoveryPoseBlendWeight() : 0.0f;
-            const USkeletalMeshComponent* Mesh = Instance ? Instance->GetSkelMeshComponent() : nullptr;
+            const float Weight = IsValid(State) ? State->GetRecoveryPoseBlendWeight() : 0.0f;
+            const USkeletalMeshComponent* Mesh = IsValid(Instance) ? Instance->GetSkelMeshComponent() : nullptr;
             const USkeletalMesh* Asset = IsValid(Mesh) ? Mesh->GetSkeletalMeshAsset() : nullptr;
-            const FPoseSnapshot* Snapshot = Instance && Weight > 0.0f
+
+            // 1. Capture ragdoll recovery snapshot if active
+            const FPoseSnapshot* Snapshot = IsValid(Instance) && Weight > 0.0f
                 ? Instance->GetPoseSnapshot(FName(TEXT("RagdollPose"))) : nullptr;
-            if (!IsValid(Asset) || !Snapshot || !Snapshot->bIsValid)
+            if (IsValid(Asset) && Snapshot && Snapshot->bIsValid)
             {
-                LocalPoseByMeshBone.Empty();
+                LocalPoseByMeshBone.Reset();
+                const FReferenceSkeleton& Ref = Asset->GetRefSkeleton();
+                const int32 Count = FMath::Min(Snapshot->BoneNames.Num(), Snapshot->LocalTransforms.Num());
+                for (int32 I = 0; I < Count; ++I)
+                {
+                    const int32 Bone = Ref.FindBoneIndex(Snapshot->BoneNames[I]);
+                    if (Bone != INDEX_NONE && !Snapshot->LocalTransforms[I].ContainsNaN())
+                        LocalPoseByMeshBone.Add(Bone, Snapshot->LocalTransforms[I]);
+                }
+                SnapshotWeight = FMath::Clamp(Weight, 0.0f, 1.0f);
+            }
+            else
+            {
+                LocalPoseByMeshBone.Reset();
+            }
+
+            // 2. Prepare detached inputs for the critically damped hair solver.
+            if (!IsValid(Asset) || !IsValid(Mesh))
+            {
                 return;
             }
-            LocalPoseByMeshBone.Reset();
-            const FReferenceSkeleton& Ref = Asset->GetRefSkeleton();
-            const int32 Count = FMath::Min(Snapshot->BoneNames.Num(), Snapshot->LocalTransforms.Num());
-            for (int32 I = 0; I < Count; ++I)
+
+            const FTransform CurrentMeshTm = Mesh->GetComponentTransform();
+            if (CurrentMeshTm.ContainsNaN() || CurrentMeshTm.GetScale3D().GetAbsMin() < UE_SMALL_NUMBER)
             {
-                const int32 Bone = Ref.FindBoneIndex(Snapshot->BoneNames[I]);
-                if (Bone != INDEX_NONE && !Snapshot->LocalTransforms[I].ContainsNaN())
-                    LocalPoseByMeshBone.Add(Bone, Snapshot->LocalTransforms[I]);
+                return;
             }
-            SnapshotWeight = FMath::Clamp(Weight, 0.0f, 1.0f);
+
+            const UPhysicsAsset* PhysAsset = Mesh->GetPhysicsAsset();
+            if (CachedHairMeshAsset.Get() != Asset || CachedHairPhysicsAsset.Get() != PhysAsset)
+            {
+                RebuildHairTopology(Asset, PhysAsset);
+            }
+
+            if (HairNodes.IsEmpty())
+            {
+                return;
+            }
+
+            const UWorld* World = Mesh->GetWorld();
+            const double Now = World ? World->GetTimeSeconds() : 0.0;
+            const double RawDt = bHasPreviousEvaluationTime ? Now - PreviousEvaluationTime
+                : (World ? World->GetDeltaSeconds() : 1.0 / 60.0);
+            PreviousEvaluationTime = Now;
+            bHasPreviousEvaluationTime = true;
+            // Use elapsed evaluated time, so update-rate optimization does not slow the
+            // simulation down. A hitch/hidden interval resets state instead of catching up
+            // with unbounded work or retaining velocity from a stale pose.
+            HairDeltaSeconds = static_cast<float>(V3DHairSimulation::BoundedDelta(RawDt));
+            HairMeshWorldTransform = CurrentMeshTm;
+            HairGravityDirWS = FVector(0.0, 0.0, -1.0);
+            if (const UCharacterMovementComponent* MoveComp = IsValid(Owner) ? Owner->FindComponentByClass<UCharacterMovementComponent>() : nullptr)
+            {
+                const FVector GravDir = MoveComp->GetGravityDirection();
+                if (!GravDir.ContainsNaN() && !GravDir.IsNearlyZero())
+                {
+                    HairGravityDirWS = GravDir.GetSafeNormal();
+                }
+            }
+
+            const bool bRagdoll = IsValid(State) && State->IsRagdollActive();
+            bHairTeleported = !bHasPrevHairMeshPos || !FMath::IsFinite(RawDt) || RawDt < 0.0 || RawDt > 0.1
+                || bRagdoll != bWasRagdoll
+                || (CurrentMeshTm.GetLocation() - PrevHairMeshPos).SizeSquared() > FMath::Square(160.0);
+            PrevHairMeshPos = CurrentMeshTm.GetLocation();
+            bHasPrevHairMeshPos = true;
+            bWasRagdoll = bRagdoll;
+
+            // Evaluate runs before skeletal physics blending. Its input graph is not the
+            // ragdoll head pose. Copy the last finalized body pose here on the game thread;
+            // never read Mesh/BodyInstance or live physics arrays on the animation worker.
+            // Only chain anchors and collision bones are copied (no full-skeleton buffer).
+            const TArray<FTransform>& CompletedPose = Mesh->GetComponentSpaceTransforms();
+            for (FHairAnchor& Anchor : HairAnchors)
+            {
+                Anchor.bHasRagdollPose = bRagdoll && CompletedPose.IsValidIndex(Anchor.MeshBoneIndex);
+                if (Anchor.bHasRagdollPose)
+                {
+                    Anchor.RagdollWorld = CompletedPose[Anchor.MeshBoneIndex] * CurrentMeshTm;
+                    Anchor.bHasRagdollPose = !Anchor.RagdollWorld.ContainsNaN();
+                }
+            }
+            for (FHairColliderPrimitive& Collider : HairColliders)
+            {
+                Collider.bHasRagdollPose = bRagdoll && CompletedPose.IsValidIndex(Collider.MeshBoneIndex);
+                if (Collider.bHasRagdollPose)
+                {
+                    Collider.RagdollBoneWS = CompletedPose[Collider.MeshBoneIndex] * CurrentMeshTm;
+                    Collider.bHasRagdollPose = !Collider.RagdollBoneWS.ContainsNaN();
+                }
+            }
+            bSimHairActive = true;
         }
 
         virtual bool Evaluate(FPoseContext& Output) override
         {
-            if (SnapshotWeight <= 0.0f) return false;
+            if (SnapshotWeight <= 0.0f && !bSimHairActive) return false;
             EvaluateAnimationNode(Output);
-            BlendRecovery(Output);
+            if (SnapshotWeight > 0.0f)
+            {
+                BlendRecovery(Output);
+            }
+            if (bSimHairActive)
+            {
+                SimulateHairInPose(Output);
+            }
             return true;
         }
 
         virtual bool Evaluate_WithRoot(FPoseContext& Output, FAnimNode_Base* Root) override
         {
-            if (SnapshotWeight <= 0.0f) return false;
+            if (SnapshotWeight <= 0.0f && !bSimHairActive) return false;
             EvaluateAnimationNode_WithRoot(Output, Root);
-            BlendRecovery(Output);
+            if (SnapshotWeight > 0.0f)
+            {
+                BlendRecovery(Output);
+            }
+            if (bSimHairActive)
+            {
+                SimulateHairInPose(Output);
+            }
             return true;
         }
 
     private:
+        void RebuildHairTopology(const USkeletalMesh* Asset, const UPhysicsAsset* PhysAsset)
+        {
+            CachedHairMeshAsset = Asset;
+            CachedHairPhysicsAsset = PhysAsset;
+            HairNodes.Reset();
+            HairAnchors.Reset();
+            HairColliders.Reset();
+            bHasPrevHairMeshPos = false;
+            bHasPreviousEvaluationTime = false;
+            if (!IsValid(Asset)) return;
+
+            const FReferenceSkeleton& Ref = Asset->GetRefSkeleton();
+            const int32 NumBones = Ref.GetNum();
+            TArray<bool> IsHairMask;
+            IsHairMask.Init(false, NumBones);
+
+            for (int32 BoneIdx = 0; BoneIdx < NumBones; ++BoneIdx)
+            {
+                const FName BoneName = Ref.GetBoneName(BoneIdx);
+                const int32 ParentIdx = Ref.GetParentIndex(BoneIdx);
+                const bool bParentIsHair = (IsHairMask.IsValidIndex(ParentIdx) && ParentIdx < BoneIdx && IsHairMask[ParentIdx]);
+                const bool bSelfIsHair = bParentIsHair || HairBonePolicy::IsHairLike(BoneName);
+                IsHairMask[BoneIdx] = bSelfIsHair;
+            }
+
+            // Populate real body/head colliders from the character's PhysicsAsset (Spheres, Capsules, Boxes).
+            if (IsValid(PhysAsset))
+            {
+                for (const TObjectPtr<USkeletalBodySetup>& BodySetupPtr : PhysAsset->SkeletalBodySetups)
+                {
+                    const USkeletalBodySetup* BodySetup = BodySetupPtr.Get();
+                    if (!IsValid(BodySetup)) continue;
+                    const int32 BoneIdx = Ref.FindBoneIndex(BodySetup->BoneName);
+                    if (BoneIdx == INDEX_NONE || !IsHairMask.IsValidIndex(BoneIdx) || IsHairMask[BoneIdx]) continue;
+
+                    const FKAggregateGeom& Agg = BodySetup->AggGeom;
+                    for (const FKSphereElem& Elem : Agg.SphereElems)
+                    {
+                        if (!FMath::IsFinite(Elem.Radius) || Elem.Radius <= 0.25f) continue;
+                        FHairColliderPrimitive Prim;
+                        Prim.MeshBoneIndex = BoneIdx;
+                        Prim.Shape = EHairColliderShape::Sphere;
+                        Prim.LocalOffset = Elem.Center;
+                        Prim.Radius = Elem.Radius;
+                        HairColliders.Add(Prim);
+                    }
+                    for (const FKSphylElem& Elem : Agg.SphylElems)
+                    {
+                        if (!FMath::IsFinite(Elem.Radius) || Elem.Radius <= 0.25f) continue;
+                        FHairColliderPrimitive Prim;
+                        Prim.MeshBoneIndex = BoneIdx;
+                        Prim.Shape = EHairColliderShape::Capsule;
+                        Prim.LocalOffset = Elem.Center;
+                        Prim.LocalRotation = Elem.Rotation.Quaternion();
+                        Prim.LocalHalfExtents = FVector(0.0, 0.0, FMath::Max(0.0f, Elem.Length * 0.5f));
+                        Prim.Radius = Elem.Radius;
+                        HairColliders.Add(Prim);
+                    }
+                    for (const FKBoxElem& Elem : Agg.BoxElems)
+                    {
+                        const FVector Half(Elem.X * 0.5f, Elem.Y * 0.5f, Elem.Z * 0.5f);
+                        if (Half.ContainsNaN() || Half.GetMin() <= 0.25) continue;
+                        FHairColliderPrimitive Prim;
+                        Prim.MeshBoneIndex = BoneIdx;
+                        Prim.Shape = EHairColliderShape::Box;
+                        Prim.LocalOffset = Elem.Center;
+                        Prim.LocalRotation = Elem.Rotation.Quaternion();
+                        Prim.LocalHalfExtents = Half;
+                        Prim.Radius = 0.0f;
+                        HairColliders.Add(Prim);
+                    }
+                }
+            }
+
+            // Fallback approximate body spheres only when the mesh has no PhysicsAsset primitives.
+            if (HairColliders.IsEmpty())
+            {
+                for (int32 BoneIdx = 0; BoneIdx < NumBones; ++BoneIdx)
+                {
+                    if (IsHairMask[BoneIdx]) continue;
+                    const FString Lower = Ref.GetBoneName(BoneIdx).ToString().ToLower();
+                    FHairColliderPrimitive Prim;
+                    Prim.MeshBoneIndex = BoneIdx;
+                    Prim.Shape = EHairColliderShape::Sphere;
+                    if (Lower == TEXT("head") || Lower.EndsWith(TEXT(":head")) || Lower.EndsWith(TEXT("_head")))
+                    {
+                        Prim.LocalOffset = FVector(0.0, 0.0, 6.0);
+                        Prim.Radius = 11.0f;
+                        HairColliders.Add(Prim);
+                    }
+                    else if (Lower == TEXT("neck") || Lower.EndsWith(TEXT(":neck")) || Lower.EndsWith(TEXT("_neck")))
+                    {
+                        Prim.Radius = 7.0f;
+                        HairColliders.Add(Prim);
+                    }
+                    else if (Lower.Contains(TEXT("spine2")) || Lower.Contains(TEXT("spine_03")) || Lower.Contains(TEXT("chest")) || Lower.Contains(TEXT("upperchest")))
+                    {
+                        Prim.LocalOffset = FVector(0.0, 0.0, 4.0);
+                        Prim.Radius = 13.5f;
+                        HairColliders.Add(Prim);
+                    }
+                    else if (Lower.Contains(TEXT("clavicle")) || Lower.Contains(TEXT("shoulder")))
+                    {
+                        Prim.Radius = 8.0f;
+                        HairColliders.Add(Prim);
+                    }
+                }
+            }
+
+            // Build topological hair simulation chain (parents always appear before children in RefSkeleton).
+            TMap<int32, int32> MeshToNodeIdx;
+            for (int32 BoneIdx = 0; BoneIdx < NumBones; ++BoneIdx)
+            {
+                if (!IsHairMask[BoneIdx]) continue;
+                // Holder bones, including rig:Hair_Root, stay attached to the scalp.
+                if (HairBonePolicy::IsHolderRoot(Ref.GetBoneName(BoneIdx)))
+                {
+                    continue;
+                }
+                const int32 ParentIdx = Ref.GetParentIndex(BoneIdx);
+                if (ParentIdx < 0 || ParentIdx >= BoneIdx) continue;
+
+                const FTransform& RefLocal = Ref.GetRefBonePose()[BoneIdx];
+                const float BoneLen = static_cast<float>(RefLocal.GetLocation().Size());
+                if (!FMath::IsFinite(BoneLen) || BoneLen < 0.25f) continue;
+
+                FHairAnimNode Node;
+                Node.MeshBoneIndex = BoneIdx;
+                Node.ParentMeshBoneIndex = ParentIdx;
+                const int32* FoundParentNode = nullptr;
+                // Imported rigs often insert zero-length helper bones. They are not
+                // particles, but descendants must still inherit the simulated ancestor.
+                for (int32 Ancestor = ParentIdx; Ancestor >= 0; )
+                {
+                    FoundParentNode = MeshToNodeIdx.Find(Ancestor);
+                    if (FoundParentNode) break;
+                    const int32 Next = Ref.GetParentIndex(Ancestor);
+                    if (Next >= Ancestor) break;
+                    Ancestor = Next;
+                }
+                Node.ParentNodeIndex = FoundParentNode ? *FoundParentNode : INDEX_NONE;
+                Node.ChainDepth = FoundParentNode ? (HairNodes[*FoundParentNode].ChainDepth + 1) : 0;
+                if (!FoundParentNode)
+                {
+                    // Multiple strands often share a single hairRoot/scalp anchor.
+                    Node.AnchorIndex = HairAnchors.IndexOfByPredicate([ParentIdx](const FHairAnchor& Anchor)
+                        { return Anchor.MeshBoneIndex == ParentIdx; });
+                    if (Node.AnchorIndex == INDEX_NONE)
+                    {
+                        FHairAnchor Anchor;
+                        Anchor.MeshBoneIndex = ParentIdx;
+                        Node.AnchorIndex = HairAnchors.Add(Anchor);
+                    }
+                }
+                const int32 NewNodeIdx = HairNodes.Add(Node);
+                MeshToNodeIdx.Add(BoneIdx, NewNodeIdx);
+            }
+        }
+
+        void SimulateHairInPose(FPoseContext& Output)
+        {
+            if (HairNodes.IsEmpty()) return;
+            const FBoneContainer& Bones = Output.Pose.GetBoneContainer();
+            FCSPose<FCompactPose> AnimatedPose;
+            AnimatedPose.InitPose(Output.Pose);
+
+            struct FWorldCollider
+            {
+                EHairColliderShape Shape = EHairColliderShape::Sphere;
+                FVector PointA = FVector::ZeroVector;
+                FVector PointB = FVector::ZeroVector;
+                FQuat WorldRot = FQuat::Identity;
+                FVector HalfExtents = FVector::ZeroVector;
+                double Radius = 0.0;
+            };
+            TArray<FWorldCollider, TInlineAllocator<24>> WorldColliders;
+            for (const FHairColliderPrimitive& Col : HairColliders)
+            {
+                const FCompactPoseBoneIndex Index = Bones.MakeCompactPoseIndex(FMeshPoseBoneIndex(Col.MeshBoneIndex));
+                if (Index == INDEX_NONE) continue;
+                const FTransform BoneWS = Col.bHasRagdollPose ? Col.RagdollBoneWS
+                    : AnimatedPose.GetComponentSpaceTransform(Index) * HairMeshWorldTransform;
+                if (BoneWS.ContainsNaN()) continue;
+                const double UniformScale = BoneWS.GetScale3D().GetAbsMax();
+                if (UniformScale < UE_SMALL_NUMBER) continue;
+
+                FWorldCollider WC;
+                WC.Shape = Col.Shape;
+                if (Col.Shape == EHairColliderShape::Sphere)
+                {
+                    WC.PointA = BoneWS.TransformPosition(Col.LocalOffset);
+                    WC.Radius = static_cast<double>(Col.Radius) * UniformScale;
+                }
+                else if (Col.Shape == EHairColliderShape::Capsule)
+                {
+                    const FVector LocalAxis = Col.LocalRotation.RotateVector(FVector(0.0, 0.0, Col.LocalHalfExtents.Z));
+                    WC.PointA = BoneWS.TransformPosition(Col.LocalOffset - LocalAxis);
+                    WC.PointB = BoneWS.TransformPosition(Col.LocalOffset + LocalAxis);
+                    WC.Radius = static_cast<double>(Col.Radius) * UniformScale;
+                }
+                else
+                {
+                    WC.PointA = BoneWS.TransformPosition(Col.LocalOffset);
+                    WC.WorldRot = (BoneWS.GetRotation() * Col.LocalRotation).GetNormalized();
+                    WC.HalfExtents = Col.LocalHalfExtents * BoneWS.GetScale3D().GetAbs();
+                }
+                WorldColliders.Add(WC);
+            }
+
+            const int32 Substeps = V3DHairSimulation::SubstepCount(HairDeltaSeconds);
+            const double Dt = Substeps > 0 ? static_cast<double>(HairDeltaSeconds) / Substeps : 0.0;
+            const FVector AccelerationWS = HairGravityDirWS * 680.0;
+            V3DHairSimulation::FCriticalStep IntegrationByDepth[5];
+            double MaxConeByDepth[5];
+            double CosConeByDepth[5];
+            for (int32 Depth = 0; Depth < 5; ++Depth)
+            {
+                const double Alpha = static_cast<double>(Depth) / 4.0;
+                IntegrationByDepth[Depth] = V3DHairSimulation::MakeCriticalStep(FMath::Lerp(18.0, 11.0, Alpha), Dt);
+                MaxConeByDepth[Depth] = FMath::DegreesToRadians(FMath::Lerp(20.0, 38.0, Alpha));
+                CosConeByDepth[Depth] = FMath::Cos(MaxConeByDepth[Depth]);
+            }
+            for (FHairAnimNode& Node : HairNodes) Node.bSolvedThisEvaluation = false;
+
+            // Reference-skeleton order is parent-first. Write only local hair transforms,
+            // preserving every animated body bone and authored local scale.
+            for (FHairAnimNode& Node : HairNodes)
+            {
+                const FCompactPoseBoneIndex BoneIndex = Bones.MakeCompactPoseIndex(FMeshPoseBoneIndex(Node.MeshBoneIndex));
+                const FCompactPoseBoneIndex ParentIndex = Bones.MakeCompactPoseIndex(FMeshPoseBoneIndex(Node.ParentMeshBoneIndex));
+                if (BoneIndex == INDEX_NONE || ParentIndex == INDEX_NONE)
+                {
+                    Node.bInitialized = false; // LOD return must not resurrect stale inertia.
+                    continue;
+                }
+                const FHairAnimNode* ParentNode = HairNodes.IsValidIndex(Node.ParentNodeIndex)
+                    ? &HairNodes[Node.ParentNodeIndex] : nullptr;
+                const FHairAnchor* AnchorSnapshot = HairAnchors.IsValidIndex(Node.AnchorIndex) ? &HairAnchors[Node.AnchorIndex] : nullptr;
+                FTransform ParentWS = AnchorSnapshot && AnchorSnapshot->bHasRagdollPose ? AnchorSnapshot->RagdollWorld
+                    : AnimatedPose.GetComponentSpaceTransform(ParentIndex) * HairMeshWorldTransform;
+                if (ParentNode && ParentNode->bSolvedThisEvaluation)
+                {
+                    const FCompactPoseBoneIndex AncestorIndex = Bones.MakeCompactPoseIndex(FMeshPoseBoneIndex(ParentNode->MeshBoneIndex));
+                    FCompactPoseBoneIndex Current = ParentIndex;
+                    FTransform Intermediate = FTransform::Identity;
+                    while (Current != INDEX_NONE && Current != AncestorIndex)
+                    {
+                        Intermediate = Intermediate * Output.Pose[Current];
+                        const FCompactPoseBoneIndex Next = Output.Pose.GetParentBoneIndex(Current);
+                        if (Next.GetInt() >= Current.GetInt()) break;
+                        Current = Next;
+                    }
+                    if (Current == AncestorIndex && AncestorIndex != INDEX_NONE)
+                        ParentWS = Intermediate * ParentNode->SolvedBoneWS;
+                }
+                const FTransform Local = Output.Pose[BoneIndex];
+                const FTransform AuthoredBoneWS = Local * ParentWS;
+                const FVector RestOffset = AuthoredBoneWS.GetLocation() - ParentWS.GetLocation();
+                const double Length = RestOffset.Size();
+                if (ParentWS.ContainsNaN() || AuthoredBoneWS.ContainsNaN() || !FMath::IsFinite(Length)
+                    || Length < 0.25 || ParentWS.GetScale3D().GetAbsMin() < UE_SMALL_NUMBER)
+                {
+                    Node.bInitialized = false;
+                    continue;
+                }
+
+                const bool bReset = !Node.bInitialized || bHairTeleported || Node.SimPosWS.ContainsNaN()
+                    || Node.VelocityWS.ContainsNaN()
+                    || (ParentWS.GetLocation() - Node.PreviousParentWS.GetLocation()).SizeSquared() > FMath::Square(160.0)
+                    || FMath::Abs(ParentWS.GetRotation() | Node.PreviousParentWS.GetRotation()) < 0.5;
+                if (bReset)
+                {
+                    Node.SimPosWS = AuthoredBoneWS.GetLocation();
+                    Node.VelocityWS = FVector::ZeroVector;
+                    Node.PreviousParentWS = ParentWS;
+                    Node.bInitialized = true;
+                }
+
+                const int32 Depth = FMath::Clamp(Node.ChainDepth, 0, 4);
+                const double MaxCone = MaxConeByDepth[Depth];
+                const FVector ParentVelocity = HairDeltaSeconds > UE_SMALL_NUMBER
+                    ? (ParentWS.GetLocation() - Node.PreviousParentWS.GetLocation()) / HairDeltaSeconds
+                    : FVector::ZeroVector;
+                FVector SegmentDir = RestOffset / Length;
+                for (int32 Step = 0; !bReset && Step < Substeps; ++Step)
+                {
+                    FTransform StepParent;
+                    StepParent.Blend(Node.PreviousParentWS, ParentWS, static_cast<float>(Step + 1) / Substeps);
+                    StepParent.NormalizeRotation();
+                    const FVector Anchor = StepParent.GetLocation();
+                    const FVector Target = StepParent.TransformPosition(Local.GetLocation());
+                    const FVector RestDir = (Target - Anchor).GetSafeNormal();
+                    V3DHairSimulation::IntegrateCriticallyDamped(Node.SimPosWS, Node.VelocityWS,
+                        Target, AccelerationWS, IntegrationByDepth[Depth]);
+                    SegmentDir = (Node.SimPosWS - Anchor).GetSafeNormal();
+                    if (SegmentDir.IsNearlyZero()) SegmentDir = RestDir;
+
+                    // A cone is a hard bend limit, not an elastic spring. The exponential
+                    // critical-damping update carries velocity in cm/s, independent of FPS.
+                    // Compare cosines instead of evaluating acos for every particle.
+                    if (FVector::DotProduct(RestDir, SegmentDir) < CosConeByDepth[Depth])
+                    {
+                        const FVector Axis = FVector::CrossProduct(RestDir, SegmentDir).GetSafeNormal();
+                        SegmentDir = Axis.IsNearlyZero() ? RestDir : FQuat(Axis, MaxCone).RotateVector(RestDir);
+                    }
+                    Node.SimPosWS = Anchor + SegmentDir * Length;
+                    const auto ResolveSphereHit = [&](const FVector& SphereCenter, double EffRadius)
+                    {
+                        if (EffRadius <= 0.1) return;
+                        if ((Node.SimPosWS - SphereCenter).SizeSquared() >= FMath::Square(EffRadius)) return;
+                        const FVector ToCenter = SphereCenter - Anchor;
+                        const double Distance = ToCenter.Size();
+                        if (Distance <= UE_SMALL_NUMBER) return;
+                        const FVector CenterDir = ToCenter / Distance;
+                        const double MaxDot = (Length * Length + Distance * Distance - EffRadius * EffRadius)
+                            / (2.0 * Length * Distance);
+                        const double Dot = FVector::DotProduct(SegmentDir, CenterDir);
+                        if (MaxDot >= 1.0 || MaxDot <= -1.0 || Dot <= MaxDot)
+                        {
+                            // Anchor is inside the sphere: slide tangentially to EffRadius without puffing beyond Target.
+                            const FVector OutDir = (Node.SimPosWS - SphereCenter).GetSafeNormal();
+                            if (!OutDir.IsNearlyZero())
+                            {
+                                const FVector Pushed = SphereCenter + OutDir * EffRadius;
+                                const FVector NewDir = (Pushed - Anchor).GetSafeNormal();
+                                if (!NewDir.IsNearlyZero())
+                                {
+                                    SegmentDir = NewDir;
+                                    Node.SimPosWS = Anchor + SegmentDir * Length;
+                                    const double InwardSpeed = FVector::DotProduct(Node.VelocityWS - ParentVelocity, OutDir);
+                                    if (InwardSpeed < 0.0) Node.VelocityWS -= OutDir * InwardSpeed;
+                                }
+                            }
+                            return;
+                        }
+                        FVector Tangent = (SegmentDir - CenterDir * Dot).GetSafeNormal();
+                        if (Tangent.IsNearlyZero()) Tangent = FVector::VectorPlaneProject(RestDir, CenterDir).GetSafeNormal();
+                        if (Tangent.IsNearlyZero()) return;
+                        // Intersection of the segment-length sphere and body sphere preserves exact length.
+                        SegmentDir = CenterDir * MaxDot + Tangent * FMath::Sqrt(FMath::Max(0.0, 1.0 - MaxDot * MaxDot));
+                        Node.SimPosWS = Anchor + SegmentDir * Length;
+                        const FVector SurfaceNormal = (Node.SimPosWS - SphereCenter).GetSafeNormal();
+                        const double InwardSpeed = FVector::DotProduct(Node.VelocityWS - ParentVelocity, SurfaceNormal);
+                        if (InwardSpeed < 0.0) Node.VelocityWS -= SurfaceNormal * InwardSpeed;
+                    };
+
+                    for (const FWorldCollider& Col : WorldColliders)
+                    {
+                        if (Col.Shape == EHairColliderShape::Sphere)
+                        {
+                            // Clamp effective radius to authored Target distance so rest-pose bangs never puff outward,
+                            // while still blocking any deeper penetration into the head/body collider.
+                            const double TargetDist = (Target - Col.PointA).Size();
+                            const double EffRadius = FMath::Min(Col.Radius, TargetDist);
+                            ResolveSphereHit(Col.PointA, EffRadius);
+                        }
+                        else if (Col.Shape == EHairColliderShape::Capsule)
+                        {
+                            const FVector TargetClosest = FMath::ClosestPointOnSegment(Target, Col.PointA, Col.PointB);
+                            const double TargetDist = (Target - TargetClosest).Size();
+                            const double EffRadius = FMath::Min(Col.Radius, TargetDist);
+                            const FVector Closest = FMath::ClosestPointOnSegment(Node.SimPosWS, Col.PointA, Col.PointB);
+                            ResolveSphereHit(Closest, EffRadius);
+                        }
+                        else
+                        {
+                            const FVector LocalTarget = Col.WorldRot.UnrotateVector(Target - Col.PointA);
+                            FVector EffHalf = Col.HalfExtents;
+                            // Shrink box along axes only if Target already rests inside so hair never puffs outward.
+                            if (FMath::Abs(LocalTarget.X) < EffHalf.X && FMath::Abs(LocalTarget.Y) < EffHalf.Y && FMath::Abs(LocalTarget.Z) < EffHalf.Z)
+                            {
+                                const double DX = EffHalf.X - FMath::Abs(LocalTarget.X);
+                                const double DY = EffHalf.Y - FMath::Abs(LocalTarget.Y);
+                                const double DZ = EffHalf.Z - FMath::Abs(LocalTarget.Z);
+                                if (DX <= DY && DX <= DZ) EffHalf.X = FMath::Abs(LocalTarget.X);
+                                else if (DY <= DZ) EffHalf.Y = FMath::Abs(LocalTarget.Y);
+                                else EffHalf.Z = FMath::Abs(LocalTarget.Z);
+                            }
+                            const FVector LocalPos = Col.WorldRot.UnrotateVector(Node.SimPosWS - Col.PointA);
+                            if (FMath::Abs(LocalPos.X) < EffHalf.X && FMath::Abs(LocalPos.Y) < EffHalf.Y && FMath::Abs(LocalPos.Z) < EffHalf.Z)
+                            {
+                                const double PenX = EffHalf.X - FMath::Abs(LocalPos.X);
+                                const double PenY = EffHalf.Y - FMath::Abs(LocalPos.Y);
+                                const double PenZ = EffHalf.Z - FMath::Abs(LocalPos.Z);
+                                FVector LocalPushed = LocalPos;
+                                FVector LocalNormal = FVector::ZeroVector;
+                                if (PenX <= PenY && PenX <= PenZ)
+                                {
+                                    const double S = LocalPos.X >= 0.0 ? 1.0 : -1.0;
+                                    LocalPushed.X = S * EffHalf.X;
+                                    LocalNormal.X = S;
+                                }
+                                else if (PenY <= PenZ)
+                                {
+                                    const double S = LocalPos.Y >= 0.0 ? 1.0 : -1.0;
+                                    LocalPushed.Y = S * EffHalf.Y;
+                                    LocalNormal.Y = S;
+                                }
+                                else
+                                {
+                                    const double S = LocalPos.Z >= 0.0 ? 1.0 : -1.0;
+                                    LocalPushed.Z = S * EffHalf.Z;
+                                    LocalNormal.Z = S;
+                                }
+                                const FVector WorldPushed = Col.PointA + Col.WorldRot.RotateVector(LocalPushed);
+                                const FVector NewDir = (WorldPushed - Anchor).GetSafeNormal();
+                                if (!NewDir.IsNearlyZero())
+                                {
+                                    SegmentDir = NewDir;
+                                    Node.SimPosWS = Anchor + SegmentDir * Length;
+                                    const FVector WorldNormal = Col.WorldRot.RotateVector(LocalNormal);
+                                    const double InwardSpeed = FVector::DotProduct(Node.VelocityWS - ParentVelocity, WorldNormal);
+                                    if (InwardSpeed < 0.0) Node.VelocityWS -= WorldNormal * InwardSpeed;
+                                }
+                            }
+                        }
+                    }
+                    // Positional projection is NOT converted back into velocity. Remove
+                    // radial energy and bound only relative motion, retaining parent travel.
+                    FVector RelativeVelocity = FVector::VectorPlaneProject(Node.VelocityWS - ParentVelocity, SegmentDir);
+                    RelativeVelocity = RelativeVelocity.GetClampedToMaxSize(FMath::Max(120.0, Length * 12.0));
+                    Node.VelocityWS = ParentVelocity + RelativeVelocity;
+                }
+
+                if (Node.SimPosWS.ContainsNaN() || Node.VelocityWS.ContainsNaN())
+                {
+                    Node.bInitialized = false;
+                    continue;
+                }
+                // Pause (dt == 0) still follows a moved anchor but creates no new energy.
+                SegmentDir = (Node.SimPosWS - ParentWS.GetLocation()).GetSafeNormal();
+                if (SegmentDir.IsNearlyZero()) SegmentDir = RestOffset / Length;
+                Node.SimPosWS = ParentWS.GetLocation() + SegmentDir * Length;
+                FTransform Solved = AuthoredBoneWS;
+                Solved.SetLocation(Node.SimPosWS);
+                Solved.SetRotation((FQuat::FindBetweenNormals(RestOffset / Length, SegmentDir)
+                    * AuthoredBoneWS.GetRotation()).GetNormalized());
+                FTransform SolvedLocal = Solved.GetRelativeTransform(ParentWS);
+                SolvedLocal.SetScale3D(Local.GetScale3D());
+                SolvedLocal.NormalizeRotation();
+                if (!SolvedLocal.ContainsNaN())
+                {
+                    Output.Pose[BoneIndex] = SolvedLocal;
+                    Node.SolvedBoneWS = SolvedLocal * ParentWS;
+                    Node.bSolvedThisEvaluation = true;
+                }
+                Node.PreviousParentWS = ParentWS;
+            }
+        }
+
         void BlendRecovery(FPoseContext& Output) const
         {
             const FBoneContainer& Bones = Output.Pose.GetBoneContainer();
@@ -104,6 +706,24 @@ namespace
 
         float SnapshotWeight = 0.0f;
         TMap<int32, FTransform> LocalPoseByMeshBone;
+
+        // Weak identity is compared only on the game thread. An unloaded mesh cannot be
+        // mistaken for a newly allocated mesh that happens to reuse the same address.
+        TWeakObjectPtr<const USkeletalMesh> CachedHairMeshAsset;
+        TWeakObjectPtr<const UPhysicsAsset> CachedHairPhysicsAsset;
+        TArray<FHairAnimNode> HairNodes;
+        TArray<FHairAnchor> HairAnchors;
+        TArray<FHairColliderPrimitive> HairColliders;
+        FTransform HairMeshWorldTransform = FTransform::Identity;
+        FVector HairGravityDirWS = FVector(0.0, 0.0, -1.0);
+        FVector PrevHairMeshPos = FVector::ZeroVector;
+        float HairDeltaSeconds = 1.0f / 60.0f;
+        double PreviousEvaluationTime = 0.0;
+        bool bHasPreviousEvaluationTime = false;
+        bool bWasRagdoll = false;
+        bool bHasPrevHairMeshPos = false;
+        bool bHairTeleported = false;
+        bool bSimHairActive = false;
     };
 }
 

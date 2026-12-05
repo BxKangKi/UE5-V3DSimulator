@@ -16,6 +16,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
+#include "PhysicsEngine/PhysicsSettings.h"
 #include "Subsystems/SubsystemCollection.h"
 
 
@@ -298,9 +299,15 @@ bool UPhysicsTransformInterpolationSubSystem::ShouldSkipComponent(const USceneCo
     }
 
     const UPrimitiveComponent* Primitive = Cast<UPrimitiveComponent>(Component);
-    if (Primitive && Primitive->IsSimulatingPhysics() && !bCanMoveSimulatingPrimitive)
+    if (Primitive && Primitive->IsSimulatingPhysics())
     {
-        return true;
+        // Under Chaos Async Physics, never teleport a simulating rigid body backwards on GT;
+        // Chaos owns its built-in render interpolation for simulating particles.
+        const UPhysicsSettings* PhysSettings = UPhysicsSettings::Get();
+        if (!bCanMoveSimulatingPrimitive || (PhysSettings && PhysSettings->bTickPhysicsAsync))
+        {
+            return true;
+        }
     }
 
     return false;
@@ -323,7 +330,7 @@ void UPhysicsTransformInterpolationSubSystem::UpdateFromGameUpdate(float DeltaTi
     // Compact first so entry indices remain stable for the immutable worker snapshots below.
     Entries.RemoveAllSwap([](const FInterpolatedTransformEntry& Entry)
     {
-        return !Entry.Component.IsValid();
+        return !Entry.Component.IsValid() || !Entry.Component->IsRegistered();
     }, EAllowShrinking::No);
 
     TArray<FPhysicsInterpolationWorkItem, TInlineAllocator<64>> WorkItems;
@@ -393,7 +400,10 @@ void UPhysicsTransformInterpolationSubSystem::UpdateFromGameUpdate(float DeltaTi
         if (!Entry) continue;
         const TWeakObjectPtr<USceneComponent> WeakComponent = Entry->Component;
         USceneComponent* Component = WeakComponent.Get();
-        if (!IsValid(Component) || ShouldSkipComponent(Component, Entry->bCanMoveSimulatingPrimitive)) continue;
+        // An earlier component's transform callback may unregister this one without destroying
+        // its UObject. Recheck registration at the write boundary, after snapshot calculation.
+        if (!IsValid(Component) || !Component->IsRegistered()
+            || ShouldSkipComponent(Component, Entry->bCanMoveSimulatingPrimitive)) continue;
 
         if (Work.bShouldApply)
         {

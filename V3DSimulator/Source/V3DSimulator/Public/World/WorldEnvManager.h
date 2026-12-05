@@ -139,6 +139,7 @@ private:
     void DestroyCloudComponent();
     void DestroyFogComponent();
     void UpdateFogProfile(float DeltaSeconds);
+    void UpdateCloudWeather(float DeltaSeconds);
     void ReleaseDynamicRenderingResources();
 
     void RegisterGameUpdate();
@@ -202,6 +203,15 @@ private:
     V3DFog::FProfile LastAppliedFogProfile;
     float FogProfilePollSeconds = 0.f;
     bool bFogProfileApplied = false;
+    float CurrentCloudWeatherAlpha = 0.f;
+    float LastAppliedCloudCoverage = -1.f;
+    float LastAppliedCloudDensity = -1.f;
+    float LastAppliedCloudOpacity = -1.f;
+    FLinearColor LastAppliedCloudTint = FLinearColor(-1.f, -1.f, -1.f, -1.f);
+    bool bCloudWeatherSnow = false;
+    float LastAppliedSkyboxCloudEnabled = -1.f;
+    float LastAppliedSkyboxCloudDensity = -1.f;
+    float LastAppliedSkyboxCloudSpeed = -1.f;
 
     /** Strong refs for asynchronously resolved global shader assets. */
     UPROPERTY(Transient)

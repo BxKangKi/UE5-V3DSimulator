@@ -116,7 +116,9 @@ void UCharacterLoadAsyncAction::Activate()
         return;
     }
 
-    if (HasAsyncWorkInFlight() || bFinished) return;
+    if (bActivated || HasAsyncWorkInFlight() || bFinished) return;
+    // Latch before OnProgress: external Blueprint handlers are reentrant, including at 0%.
+    bActivated = true;
     bCancelled = false;
     bFinished = false;
     bMeshLoadInFlight = false;
@@ -655,8 +657,12 @@ void UCharacterLoadAsyncAction::BuildHairPhysics_GameThread()
 
     if (IsValid(PendingRuntimePhysicsAsset))
     {
-        UCharacterFunctionLibrary::SetupAllBodiesBelowCollidersAndConstraints(
-            PendingRuntimePhysicsAsset, PendingSkeletalMesh, FName(BONE_HAIR_ROOT));
+        // Hair is driven exclusively by UCharacterAnimInstance's Animation-Physics solver.
+        // Removing Chaos bodies/constraints for hair bones guarantees UE5's BlendInPhysicsInternal
+        // always chains hair directly onto the ragdoll head instead of pinning disabled hair bodies
+        // at the pre-ragdoll component origin.
+        UCharacterFunctionLibrary::RemoveHairPhysicsBodiesAndConstraints(
+            PendingRuntimePhysicsAsset, PendingSkeletalMesh);
     }
 
     OnProgress.Broadcast(0.88f);

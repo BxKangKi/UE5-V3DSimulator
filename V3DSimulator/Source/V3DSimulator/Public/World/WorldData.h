@@ -50,6 +50,27 @@ struct V3DSIMULATOR_API FLevelCloudSettings
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Level|Cloud")
     FLinearColor Tint = FLinearColor::White;
 
+    /** When true (default), rain/snow automatically increases cloud coverage/density unless overridden in config.json. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Level|Cloud")
+    bool bUseWeatherDefaults = true;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Level|Cloud")
+    float RainCoverage = 1.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Level|Cloud")
+    float RainDensity = 1.8f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Level|Cloud")
+    float RainOpacity = 1.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Level|Cloud")
+    FLinearColor RainTint = FLinearColor(0.42f, 0.46f, 0.52f, 1.0f);
+
+    bool bHasRainCoverageOverride = false;
+    bool bHasRainDensityOverride = false;
+    bool bHasRainOpacityOverride = false;
+    bool bHasRainTintOverride = false;
+
     TSharedRef<FJsonObject> ToJson() const;
     bool FromJson(const TSharedPtr<FJsonObject>& Json);
 };

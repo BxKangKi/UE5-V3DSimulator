@@ -46,6 +46,13 @@ private:
     float SampleSeconds = 0.0f;
     double VisibleSeconds = 0.0;
     uint64 VisibleFrames = 0;
+    void RefreshSceneGeometryStats(UWorld* World);
     FString HardwareDescription;
     int32 TotalMemoryMB = 0;
+    float SceneStatsAccumulator = 1.0f;
+    int32 CachedActorCount = 0;
+    int32 CachedVisibleMeshComponents = 0;
+    int32 CachedMeshInstances = 0;
+    int64 CachedSceneVertices = 0;
+    int64 CachedSceneTriangles = 0;
 };
