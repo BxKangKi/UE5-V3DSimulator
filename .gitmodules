@@ -1,0 +1,9 @@
+[submodule "V3DSimulator/Plugins/V3DRuntime"]
+	path = V3DSimulator/Plugins/V3DRuntime
+	url = https://github.com/BxKangKi/V3DRuntime.git
+[submodule "V3DSimulator/Plugins/ShaderLibrary"]
+	path = V3DSimulator/Plugins/ShaderLibrary
+	url = https://github.com/BxKangKi/ShaderLibrary.git
+[submodule "V3DSimulator/Plugins/glTFRuntime"]
+	path = V3DSimulator/Plugins/glTFRuntime
+	url = https://github.com/BxKangKi/glTFRuntime.git
