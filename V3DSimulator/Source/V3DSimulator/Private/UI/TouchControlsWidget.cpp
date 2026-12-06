@@ -1,0 +1,1093 @@
+// Copyright © 2026 BxKangKi. Licensed under the MIT License.
+
+/**
+ * @file TouchControlsWidget.cpp
+ * Implementation of the native multi-touch gameplay HUD overlay.
+ */
+
+#include "UI/TouchControlsWidget.h"
+
+#include "Blueprint/WidgetTree.h"
+#include "Character/PlayerCharacterController.h"
+#include "Character/CharacterController.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "Framework/Application/SlateApplication.h"
+#include "UI/CreatorHUDWidget.h"
+#include "Components/Border.h"
+#include "Components/CanvasPanel.h"
+#include "Components/CanvasPanelSlot.h"
+#include "Components/TextBlock.h"
+#include "Setting/GameSettings.h"
+#include "Styling/CoreStyle.h"
+#include "Styling/SlateBrush.h"
+#include "System/GameManagerSubSystem.h"
+
+namespace TouchControlsPalette
+{
+    const FLinearColor StickBaseFill(0.06f, 0.08f, 0.12f, 0.44f);
+    const FLinearColor StickBaseOutline(0.75f, 0.84f, 0.96f, 0.48f);
+    const FLinearColor StickKnobFill(0.88f, 0.93f, 1.00f, 0.78f);
+    const FLinearColor StickKnobOutline(1.00f, 1.00f, 1.00f, 0.90f);
+
+    const FLinearColor ActionIdleFill(0.07f, 0.10f, 0.15f, 0.56f);
+    const FLinearColor ActionIdleOutline(0.72f, 0.82f, 0.95f, 0.55f);
+    const FLinearColor ActionPressedFill(0.20f, 0.52f, 0.90f, 0.82f);
+    const FLinearColor ActionPressedOutline(0.85f, 0.95f, 1.00f, 0.95f);
+
+    const FLinearColor PrimaryIdleFill(0.10f, 0.34f, 0.62f, 0.68f);
+    const FLinearColor PrimaryIdleOutline(0.50f, 0.80f, 1.00f, 0.80f);
+
+    const FLinearColor ToggleActiveFill(0.14f, 0.62f, 0.46f, 0.82f);
+    const FLinearColor ToggleActiveOutline(0.65f, 1.00f, 0.84f, 0.95f);
+
+    const FLinearColor AimActiveFill(0.82f, 0.50f, 0.12f, 0.85f);
+    const FLinearColor AimActiveOutline(1.00f, 0.86f, 0.55f, 0.96f);
+
+    const FLinearColor TopBarFill(0.06f, 0.09f, 0.14f, 0.62f);
+    const FLinearColor TopBarOutline(0.76f, 0.85f, 0.96f, 0.58f);
+
+    const FLinearColor TextColor(0.95f, 0.97f, 1.00f, 0.96f);
+}
+
+UTouchControlsWidget::UTouchControlsWidget(const FObjectInitializer& ObjectInitializer)
+    : Super(ObjectInitializer)
+{
+    SetIsFocusable(false);
+    SetVisibility(ESlateVisibility::Collapsed);
+}
+
+TSharedRef<SWidget> UTouchControlsWidget::RebuildWidget()
+{
+    if (WidgetTree && !IsValid(RootCanvasPanel))
+    {
+        BuildTouchLayout();
+    }
+    return Super::RebuildWidget();
+}
+
+void UTouchControlsWidget::NativeConstruct()
+{
+    Super::NativeConstruct();
+    if (!IsValid(RootCanvasPanel))
+    {
+        BuildTouchLayout();
+    }
+    CachedPC = Cast<APlayerCharacterController>(GetOwningPlayer());
+    CachedManager = UGameManagerSubSystem::FindGameManager(CachedPC.Get());
+    if (const APlayerCharacterController* PC = ResolvePlayerController())
+    {
+        if (const UGameManagerSubSystem* Manager = UGameManagerSubSystem::FindGameManager(PC))
+        {
+            if (const UGameSettings* Settings = Manager->GetGameSettings())
+            {
+                ApplyTouchScale(Settings->GetClampedTouchButtonScale());
+            }
+        }
+    }
+    UpdateStickKnobVisual();
+    RefreshButtonVisuals();
+}
+
+void UTouchControlsWidget::NativeDestruct()
+{
+    ResetTransientTouchInputs(true);
+    Super::NativeDestruct();
+}
+
+void UTouchControlsWidget::BuildTouchLayout()
+{
+    if (!WidgetTree)
+    {
+        return;
+    }
+
+    RootCanvasPanel = WidgetTree->ConstructWidget<UCanvasPanel>(UCanvasPanel::StaticClass(), TEXT("TouchControlsRootCanvas"));
+    if (!IsValid(RootCanvasPanel))
+    {
+        return;
+    }
+    RootCanvasPanel->SetVisibility(ESlateVisibility::Visible);
+    WidgetTree->RootWidget = RootCanvasPanel;
+
+    // 1. Bottom-Left: Virtual Analog Stick (Movement)
+    StickBaseBorder = WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass(), TEXT("TouchStickBase"));
+    if (IsValid(StickBaseBorder))
+    {
+        StickBaseBorder->SetVisibility(ESlateVisibility::HitTestInvisible);
+        StickBaseBorder->SetPadding(FMargin(0.0f));
+
+        if (UCanvasPanelSlot* BaseSlot = RootCanvasPanel->AddChildToCanvas(StickBaseBorder))
+        {
+            BaseSlot->SetAnchors(FAnchors(0.0f, 1.0f, 0.0f, 1.0f));
+            BaseSlot->SetAlignment(FVector2D(0.0f, 1.0f));
+            BaseSlot->SetPosition(FVector2D(56.0f, -52.0f));
+            BaseSlot->SetSize(FVector2D(BaseStickDiameter, BaseStickDiameter));
+        }
+
+        if (UCanvasPanel* StickInnerCanvas = WidgetTree->ConstructWidget<UCanvasPanel>(UCanvasPanel::StaticClass(), TEXT("TouchStickInnerCanvas")))
+        {
+            StickInnerCanvas->SetVisibility(ESlateVisibility::HitTestInvisible);
+            StickBaseBorder->SetContent(StickInnerCanvas);
+
+            StickKnobBorder = WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass(), TEXT("TouchStickKnob"));
+            if (IsValid(StickKnobBorder))
+            {
+                StickKnobBorder->SetVisibility(ESlateVisibility::HitTestInvisible);
+                StickKnobSlot = StickInnerCanvas->AddChildToCanvas(StickKnobBorder);
+                if (IsValid(StickKnobSlot))
+                {
+                    StickKnobSlot->SetAnchors(FAnchors(0.5f, 0.5f, 0.5f, 0.5f));
+                    StickKnobSlot->SetAlignment(FVector2D(0.5f, 0.5f));
+                    StickKnobSlot->SetSize(FVector2D(BaseStickKnobDiameter, BaseStickKnobDiameter));
+                    StickKnobSlot->SetPosition(FVector2D::ZeroVector);
+                }
+            }
+        }
+    }
+
+    // 2. Top-Center: Pause & Chat pill buttons
+    const FAnchors TopCenterAnchor(0.5f, 0.0f, 0.5f, 0.0f);
+    PauseBorder = CreateActionButton(
+        RootCanvasPanel,
+        TEXT("TouchPauseButton"),
+        TopCenterAnchor,
+        FVector2D(1.0f, 0.0f),
+        FVector2D(84.0f, 40.0f),
+        FVector2D(-8.0f, 16.0f),
+        14.0f,
+        NSLOCTEXT("TouchHUD", "Pause", "PAUSE"),
+        PauseLabel);
+
+    ChatBorder = CreateActionButton(
+        RootCanvasPanel,
+        TEXT("TouchChatButton"),
+        TopCenterAnchor,
+        FVector2D(0.0f, 0.0f),
+        FVector2D(84.0f, 40.0f),
+        FVector2D(8.0f, 16.0f),
+        14.0f,
+        NSLOCTEXT("TouchHUD", "Chat", "CHAT"),
+        ChatLabel);
+
+    // 3. Bottom-Right Thumb Arc:
+    //    - LMB (tap = fire / place+release aim; hold 0.35s = toggle aim)
+    //    - JUMP (press/hold, double-tap to fly)
+    //    - INTERACT (enter/exit vehicle & interact)
+    //    - CROUCH (toggle)
+    const FAnchors BottomRightAnchor(1.0f, 1.0f, 1.0f, 1.0f);
+    const FVector2D BottomRightAlign(1.0f, 1.0f);
+
+    LeftClickBorder = CreateActionButton(
+        RootCanvasPanel,
+        TEXT("TouchLeftClickButton"),
+        BottomRightAnchor,
+        BottomRightAlign,
+        FVector2D(94.0f, 94.0f),
+        FVector2D(-56.0f, -138.0f),
+        47.0f,
+        NSLOCTEXT("TouchHUD", "LeftClick", "LMB"),
+        LeftClickLabel);
+
+    JumpBorder = CreateActionButton(
+        RootCanvasPanel,
+        TEXT("TouchJumpButton"),
+        BottomRightAnchor,
+        BottomRightAlign,
+        FVector2D(82.0f, 82.0f),
+        FVector2D(-62.0f, -256.0f),
+        41.0f,
+        NSLOCTEXT("TouchHUD", "Jump", "JUMP"),
+        JumpLabel);
+
+    InteractBorder = CreateActionButton(
+        RootCanvasPanel,
+        TEXT("TouchInteractButton"),
+        BottomRightAnchor,
+        BottomRightAlign,
+        FVector2D(78.0f, 78.0f),
+        FVector2D(-178.0f, -190.0f),
+        39.0f,
+        NSLOCTEXT("TouchHUD", "Interact", "USE"),
+        InteractLabel);
+
+    CrouchToggleBorder = CreateActionButton(
+        RootCanvasPanel,
+        TEXT("TouchCrouchToggleButton"),
+        BottomRightAnchor,
+        BottomRightAlign,
+        FVector2D(78.0f, 78.0f),
+        FVector2D(-180.0f, -64.0f),
+        39.0f,
+        NSLOCTEXT("TouchHUD", "CrouchOff", "CROUCH"),
+        CrouchToggleLabel);
+
+    ApplyTouchScale(AppliedScale);
+}
+
+void UTouchControlsWidget::ApplyTouchScale(const float NewScale)
+{
+    const float SafeScale = FMath::IsFinite(NewScale) ? FMath::Clamp(NewScale, 0.5f, 2.0f) : 1.0f;
+    AppliedScale = SafeScale;
+
+    const float StickSize = BaseStickDiameter * SafeScale;
+    const float KnobSize = BaseStickKnobDiameter * SafeScale;
+    const int32 FontSize = FMath::Clamp(FMath::RoundToInt(14.0f * SafeScale), 9, 28);
+    const int32 TopFontSize = FMath::Clamp(FMath::RoundToInt(13.0f * SafeScale), 9, 24);
+    const FSlateFontInfo ScaledFont = FCoreStyle::GetDefaultFontStyle("Bold", FontSize);
+    const FSlateFontInfo ScaledTopFont = FCoreStyle::GetDefaultFontStyle("Bold", TopFontSize);
+
+    if (IsValid(StickBaseBorder))
+    {
+        ApplyRoundedStyle(
+            StickBaseBorder,
+            TouchControlsPalette::StickBaseFill,
+            TouchControlsPalette::StickBaseOutline,
+            StickSize * 0.5f,
+            2.5f);
+        if (UCanvasPanelSlot* BaseSlot = Cast<UCanvasPanelSlot>(StickBaseBorder->Slot))
+        {
+            BaseSlot->SetPosition(FVector2D(56.0f, -52.0f));
+            BaseSlot->SetSize(FVector2D(StickSize, StickSize));
+        }
+    }
+
+    if (IsValid(StickKnobBorder))
+    {
+        ApplyRoundedStyle(
+            StickKnobBorder,
+            TouchControlsPalette::StickKnobFill,
+            TouchControlsPalette::StickKnobOutline,
+            KnobSize * 0.5f,
+            0.0f);
+    }
+    if (IsValid(StickKnobSlot))
+    {
+        StickKnobSlot->SetSize(FVector2D(KnobSize, KnobSize));
+    }
+
+    auto ScaleSquareButton = [SafeScale, &ScaledFont](UBorder* Border, UTextBlock* Label, float BaseSize, const FVector2D& BaseOffset)
+    {
+        if (IsValid(Border))
+        {
+            if (UCanvasPanelSlot* SlotPtr = Cast<UCanvasPanelSlot>(Border->Slot))
+            {
+                const float ScaledSize = BaseSize * SafeScale;
+                SlotPtr->SetSize(FVector2D(ScaledSize, ScaledSize));
+                SlotPtr->SetPosition(FVector2D(BaseOffset.X * SafeScale, BaseOffset.Y * SafeScale));
+            }
+        }
+        if (IsValid(Label))
+        {
+            Label->SetFont(ScaledFont);
+        }
+    };
+
+    auto ScaleTopPill = [this, SafeScale, &ScaledTopFont](UBorder* Border, UTextBlock* Label, float BaseX)
+    {
+        if (IsValid(Border))
+        {
+            if (UCanvasPanelSlot* SlotPtr = Cast<UCanvasPanelSlot>(Border->Slot))
+            {
+                SlotPtr->SetSize(FVector2D(86.0f * SafeScale, 40.0f * SafeScale));
+                SlotPtr->SetPosition(FVector2D(BaseX * SafeScale, 16.0f));
+            }
+            ApplyRoundedStyle(Border, TouchControlsPalette::TopBarFill, TouchControlsPalette::TopBarOutline, 14.0f * SafeScale, 0.0f);
+        }
+        if (IsValid(Label))
+        {
+            Label->SetFont(ScaledTopFont);
+        }
+    };
+
+    ScaleTopPill(PauseBorder, PauseLabel, -8.0f);
+    ScaleTopPill(ChatBorder, ChatLabel, 8.0f);
+
+    ScaleSquareButton(LeftClickBorder, LeftClickLabel, 94.0f, FVector2D(-56.0f, -138.0f));
+    ScaleSquareButton(JumpBorder, JumpLabel, 82.0f, FVector2D(-62.0f, -256.0f));
+    ScaleSquareButton(InteractBorder, InteractLabel, 78.0f, FVector2D(-178.0f, -190.0f));
+    ScaleSquareButton(CrouchToggleBorder, CrouchToggleLabel, 78.0f, FVector2D(-180.0f, -64.0f));
+
+    UpdateStickKnobVisual();
+    RefreshButtonVisuals();
+}
+
+UBorder* UTouchControlsWidget::CreateActionButton(
+    UCanvasPanel* RootCanvas,
+    const FName WidgetName,
+    const FAnchors& Anchors,
+    const FVector2D& Alignment,
+    const FVector2D& Size,
+    const FVector2D& Position,
+    const float CornerRadius,
+    const FText& Label,
+    TObjectPtr<UTextBlock>& OutLabel)
+{
+    if (!WidgetTree || !IsValid(RootCanvas))
+    {
+        return nullptr;
+    }
+
+    UBorder* ButtonBorder = WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass(), WidgetName);
+    if (!IsValid(ButtonBorder))
+    {
+        return nullptr;
+    }
+
+    ButtonBorder->SetVisibility(ESlateVisibility::HitTestInvisible);
+    ButtonBorder->SetHorizontalAlignment(HAlign_Center);
+    ButtonBorder->SetVerticalAlignment(VAlign_Center);
+    ButtonBorder->SetPadding(FMargin(4.0f));
+    ApplyRoundedStyle(
+        ButtonBorder,
+        TouchControlsPalette::ActionIdleFill,
+        TouchControlsPalette::ActionIdleOutline,
+        CornerRadius,
+        0.0f);
+
+    if (UCanvasPanelSlot* SlotPtr = RootCanvas->AddChildToCanvas(ButtonBorder))
+    {
+        SlotPtr->SetAnchors(Anchors);
+        SlotPtr->SetAlignment(Alignment);
+        SlotPtr->SetPosition(Position);
+        SlotPtr->SetSize(Size);
+    }
+
+    OutLabel = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass());
+    if (IsValid(OutLabel))
+    {
+        OutLabel->SetVisibility(ESlateVisibility::HitTestInvisible);
+        OutLabel->SetText(Label);
+        OutLabel->SetJustification(ETextJustify::Center);
+        OutLabel->SetColorAndOpacity(FSlateColor(TouchControlsPalette::TextColor));
+        FSlateFontInfo FontInfo = FCoreStyle::GetDefaultFontStyle("Bold", 14);
+        OutLabel->SetFont(FontInfo);
+        ButtonBorder->SetContent(OutLabel);
+    }
+
+    return ButtonBorder;
+}
+
+void UTouchControlsWidget::ApplyRoundedStyle(
+    UBorder* Border,
+    const FLinearColor& FillColor,
+    const FLinearColor& OutlineColor,
+    const float CornerRadius,
+    const float OutlineWidth) const
+{
+    if (!IsValid(Border))
+    {
+        return;
+    }
+
+    FSlateBrush Brush;
+    Brush.DrawAs = ESlateBrushDrawType::RoundedBox;
+    Brush.TintColor = FSlateColor(FillColor);
+    Brush.OutlineSettings.CornerRadii = FVector4(CornerRadius, CornerRadius, CornerRadius, CornerRadius);
+    Brush.OutlineSettings.RoundingType = ESlateBrushRoundingType::FixedRadius;
+    Brush.OutlineSettings.Color = FSlateColor(OutlineColor);
+    Brush.OutlineSettings.Width = OutlineWidth;
+    Border->SetBrush(Brush);
+}
+
+APlayerCharacterController* UTouchControlsWidget::ResolvePlayerController() const
+{
+    if (APlayerCharacterController* PC = CachedPC.Get(); IsValid(PC))
+    {
+        return PC;
+    }
+    return Cast<APlayerCharacterController>(GetOwningPlayer());
+}
+
+bool UTouchControlsWidget::HasActiveCapturedPointer() const
+{
+    return StickPointerId != INDEX_NONE
+        || JumpPointerId != INDEX_NONE
+        || LeftClickPointerId != INDEX_NONE
+        || LookPointerId != INDEX_NONE
+        || CrouchPointerId != INDEX_NONE
+        || InteractPointerId != INDEX_NONE;
+}
+
+bool UTouchControlsWidget::IsControlledCharacterFlying(const APlayerCharacterController* PC) const
+{
+    if (!IsValid(PC))
+    {
+        return false;
+    }
+    if (const ACharacterController* CharCtrl = Cast<ACharacterController>(PC->GetPawn()))
+    {
+        if (const UCharacterMovementComponent* MoveComp = CharCtrl->GetCharacterMovement())
+        {
+            return MoveComp->IsFlying();
+        }
+    }
+    return false;
+}
+
+UTouchControlsWidget::ETouchControlZone UTouchControlsWidget::HitTestScreenPosition(const FVector2D& ScreenPosition) const
+{
+    auto IsInsideWidget = [&ScreenPosition](const UWidget* Widget, float ExtraPaddingPx = 0.0f) -> bool
+    {
+        if (!IsValid(Widget))
+        {
+            return false;
+        }
+        const FGeometry Geo = Widget->GetCachedGeometry();
+        const FVector2D LocalSize = Geo.GetLocalSize();
+        if (LocalSize.X <= 1.0f || LocalSize.Y <= 1.0f)
+        {
+            return false;
+        }
+        const FVector2D LocalPos = Geo.AbsoluteToLocal(ScreenPosition);
+        return LocalPos.X >= -ExtraPaddingPx
+            && LocalPos.Y >= -ExtraPaddingPx
+            && LocalPos.X <= LocalSize.X + ExtraPaddingPx
+            && LocalPos.Y <= LocalSize.Y + ExtraPaddingPx;
+    };
+
+    if (IsInsideWidget(PauseBorder, 6.0f * AppliedScale))
+    {
+        return ETouchControlZone::Pause;
+    }
+    if (IsInsideWidget(ChatBorder, 6.0f * AppliedScale))
+    {
+        return ETouchControlZone::Chat;
+    }
+    if (IsInsideWidget(StickBaseBorder, 20.0f * AppliedScale))
+    {
+        return ETouchControlZone::Stick;
+    }
+    if (IsInsideWidget(LeftClickBorder, 8.0f * AppliedScale))
+    {
+        return ETouchControlZone::LeftClick;
+    }
+    if (IsInsideWidget(JumpBorder, 8.0f * AppliedScale))
+    {
+        return ETouchControlZone::Jump;
+    }
+    if (IsInsideWidget(InteractBorder, 8.0f * AppliedScale))
+    {
+        return ETouchControlZone::Interact;
+    }
+    if (IsInsideWidget(CrouchToggleBorder, 8.0f * AppliedScale))
+    {
+        return ETouchControlZone::Crouch;
+    }
+    return ETouchControlZone::CameraLook;
+}
+
+bool UTouchControlsWidget::HandlePointerDown(const int32 PointerId, const FVector2D& ScreenPosition, bool& OutNeedsCapture)
+{
+    OutNeedsCapture = false;
+    bShouldReleaseCaptureOnDown = false;
+    APlayerCharacterController* PC = ResolvePlayerController();
+    if (!IsValid(PC))
+    {
+        return false;
+    }
+
+    const ETouchControlZone Zone = HitTestScreenPosition(ScreenPosition);
+
+    // Always prioritize Pause and Chat immediately so no held button or stale capture can block them.
+    if (Zone == ETouchControlZone::Pause)
+    {
+        ResetTransientTouchInputs(false);
+        bShouldReleaseCaptureOnDown = true;
+        if (FSlateApplication::IsInitialized())
+        {
+            FSlateApplication::Get().ReleaseAllPointerCapture();
+        }
+        PC->Input_PausePressed();
+        return true;
+    }
+    if (Zone == ETouchControlZone::Chat)
+    {
+        ResetTransientTouchInputs(false);
+        bShouldReleaseCaptureOnDown = true;
+        if (FSlateApplication::IsInitialized())
+        {
+            FSlateApplication::Get().ReleaseAllPointerCapture();
+        }
+        PC->Input_ChatPressed();
+        return true;
+    }
+
+    // Recover cleanly if a previous pointer release was missed before reusing the same PointerId.
+    if (PointerId == StickPointerId || PointerId == JumpPointerId || PointerId == LeftClickPointerId
+        || PointerId == LookPointerId || PointerId == CrouchPointerId || PointerId == InteractPointerId)
+    {
+        HandlePointerUp(PointerId);
+    }
+
+    // Forward taps on CreatorHUD's Inventory & Hotbar buttons immediately (works even during multi-touch joystick capture).
+    if (UCreatorHUDWidget* CreatorHUD = Cast<UCreatorHUDWidget>(PC->GetCreatorHUDWidget());
+        IsValid(CreatorHUD) && CreatorHUD->TryHandleTouchAtScreenPosition(ScreenPosition))
+    {
+        OutNeedsCapture = false;
+        return true;
+    }
+
+    switch (Zone)
+    {
+
+    case ETouchControlZone::Stick:
+        if (StickPointerId == INDEX_NONE)
+        {
+            StickPointerId = PointerId;
+            UpdateStickFromScreenPosition(ScreenPosition);
+            OutNeedsCapture = true;
+            return true;
+        }
+        return false;
+
+    case ETouchControlZone::Jump:
+        if (JumpPointerId == INDEX_NONE)
+        {
+            JumpPointerId = PointerId;
+            PC->Input_JumpStarted();
+            RefreshButtonVisuals();
+            OutNeedsCapture = true;
+            return true;
+        }
+        return false;
+
+    case ETouchControlZone::LeftClick:
+        if (LeftClickPointerId == INDEX_NONE)
+        {
+            LeftClickPointerId = PointerId;
+            LeftClickHoldElapsed = 0.0f;
+            bLeftClickHoldTriggeredAim = false;
+            const UGameManagerSubSystem* Manager = UGameManagerSubSystem::FindGameManager(PC);
+            bLeftClickStartedWhileAiming = IsValid(Manager) && Manager->IsPlacementAimActive();
+            RefreshButtonVisuals();
+            OutNeedsCapture = true;
+            return true;
+        }
+        return false;
+
+    case ETouchControlZone::Interact:
+        InteractPointerId = PointerId;
+        PC->Input_InteractPressed();
+        RefreshButtonVisuals();
+        OutNeedsCapture = true;
+        return true;
+
+    case ETouchControlZone::Crouch:
+        if (IsControlledCharacterFlying(PC))
+        {
+            // While flying, Down is strictly hold-only (not a toggle).
+            if (CrouchPointerId == INDEX_NONE)
+            {
+                CrouchPointerId = PointerId;
+                PC->Input_CrouchStarted();
+                RefreshButtonVisuals();
+                OutNeedsCapture = true;
+                return true;
+            }
+            return false;
+        }
+        // Grounded crouch remains a toggle.
+        bCrouchToggled = !bCrouchToggled;
+        if (bCrouchToggled)
+        {
+            PC->Input_CrouchStarted();
+        }
+        else
+        {
+            PC->Input_CrouchCompleted();
+        }
+        RefreshButtonVisuals();
+        return true;
+
+    case ETouchControlZone::CameraLook:
+        if (PC->IsAutoFollowCameraEnabled())
+        {
+            return false;
+        }
+        if (LookPointerId == INDEX_NONE)
+        {
+            LookPointerId = PointerId;
+            LastLookScreenPos = ScreenPosition;
+            OutNeedsCapture = true;
+            return true;
+        }
+        return false;
+
+    default:
+        return false;
+    }
+}
+
+bool UTouchControlsWidget::HandlePointerMove(const int32 PointerId, const FVector2D& ScreenPosition)
+{
+    if (PointerId == StickPointerId)
+    {
+        UpdateStickFromScreenPosition(ScreenPosition);
+        return true;
+    }
+
+    if (PointerId == LookPointerId)
+    {
+        const FVector2D Delta = ScreenPosition - LastLookScreenPos;
+        LastLookScreenPos = ScreenPosition;
+        if (APlayerCharacterController* PC = ResolvePlayerController();
+            IsValid(PC) && !PC->IsAutoFollowCameraEnabled() && FMath::IsFinite(Delta.X) && FMath::IsFinite(Delta.Y))
+        {
+            PC->Input_Look(FVector2D(Delta.X * TouchLookScale, -Delta.Y * TouchLookScale));
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool UTouchControlsWidget::HandlePointerUp(const int32 PointerId)
+{
+    bool bHandled = false;
+    APlayerCharacterController* PC = ResolvePlayerController();
+
+    if (PointerId == StickPointerId)
+    {
+        StickPointerId = INDEX_NONE;
+        StickAxis = FVector2D::ZeroVector;
+        UpdateStickKnobVisual();
+        if (IsValid(PC))
+        {
+            if (bTouchSprintActive)
+            {
+                PC->Input_SprintCompleted();
+            }
+            if (bHasSentNonZeroStick)
+            {
+                PC->Input_Move(FVector2D::ZeroVector);
+            }
+        }
+        bTouchSprintActive = false;
+        bHasSentNonZeroStick = false;
+        bHandled = true;
+    }
+
+    if (PointerId == JumpPointerId)
+    {
+        JumpPointerId = INDEX_NONE;
+        if (IsValid(PC))
+        {
+            PC->Input_JumpCompleted();
+        }
+        RefreshButtonVisuals();
+        bHandled = true;
+    }
+
+    if (PointerId == LeftClickPointerId)
+    {
+        const bool bWasShortTap = !bLeftClickHoldTriggeredAim;
+        LeftClickPointerId = INDEX_NONE;
+        LeftClickHoldElapsed = 0.0f;
+        bLeftClickHoldTriggeredAim = false;
+        bLeftClickStartedWhileAiming = false;
+
+        if (bWasShortTap && IsValid(PC))
+        {
+            // Keep Touch Aim toggled ON after placing/firing until the user toggles it OFF.
+            PC->Input_PrimaryPressed();
+        }
+        RefreshButtonVisuals();
+        bHandled = true;
+    }
+
+    if (PointerId == CrouchPointerId)
+    {
+        CrouchPointerId = INDEX_NONE;
+        if (IsValid(PC))
+        {
+            PC->Input_CrouchCompleted();
+        }
+        RefreshButtonVisuals();
+        bHandled = true;
+    }
+
+    if (PointerId == InteractPointerId)
+    {
+        InteractPointerId = INDEX_NONE;
+        RefreshButtonVisuals();
+        bHandled = true;
+    }
+
+    if (PointerId == LookPointerId)
+    {
+        LookPointerId = INDEX_NONE;
+        bHandled = true;
+    }
+
+    return bHandled;
+}
+
+void UTouchControlsWidget::UpdateStickFromScreenPosition(const FVector2D& ScreenPosition)
+{
+    if (!IsValid(StickBaseBorder))
+    {
+        return;
+    }
+
+    const FGeometry Geo = StickBaseBorder->GetCachedGeometry();
+    const FVector2D LocalSize = Geo.GetLocalSize();
+    if (LocalSize.X <= 1.0f || LocalSize.Y <= 1.0f)
+    {
+        return;
+    }
+
+    const FVector2D LocalPos = Geo.AbsoluteToLocal(ScreenPosition);
+    const FVector2D Center = LocalSize * 0.5f;
+    const FVector2D Offset = LocalPos - Center;
+    const float Radius = FMath::Max(1.0f, BaseStickMaxRadius * AppliedScale);
+    const FVector2D ClampedOffset = Offset.GetClampedToMaxSize(Radius);
+
+    FVector2D Normalized(ClampedOffset.X / Radius, -ClampedOffset.Y / Radius);
+    const float Mag = Normalized.Size();
+    if (Mag < StickDeadZone || !FMath::IsFinite(Mag))
+    {
+        StickAxis = FVector2D::ZeroVector;
+    }
+    else
+    {
+        const float RescaledMag = FMath::Clamp((Mag - StickDeadZone) / (1.0f - StickDeadZone), 0.0f, 1.0f);
+        StickAxis = (Normalized / Mag) * RescaledMag;
+    }
+
+    UpdateStickKnobVisual();
+}
+
+void UTouchControlsWidget::UpdateStickKnobVisual()
+{
+    if (!IsValid(StickKnobSlot))
+    {
+        return;
+    }
+    const float MaxRadius = BaseStickMaxRadius * AppliedScale;
+    const FVector2D VisualPos(StickAxis.X * MaxRadius, -StickAxis.Y * MaxRadius);
+    StickKnobSlot->SetPosition(VisualPos);
+}
+
+void UTouchControlsWidget::RefreshButtonVisuals()
+{
+    bool bAimActive = false;
+    if (const APlayerCharacterController* PC = ResolvePlayerController())
+    {
+        if (const UGameManagerSubSystem* Manager = UGameManagerSubSystem::FindGameManager(PC))
+        {
+            bAimActive = Manager->IsPlacementAimActive();
+        }
+    }
+
+    const bool bFlyingNow = IsControlledCharacterFlying(ResolvePlayerController());
+    const bool bJumpPressed = JumpPointerId != INDEX_NONE;
+    const bool bLeftPressed = LeftClickPointerId != INDEX_NONE;
+    const bool bInteractPressed = InteractPointerId != INDEX_NONE;
+    const bool bDownPressed = CrouchPointerId != INDEX_NONE;
+
+    if (IsValid(LeftClickBorder))
+    {
+        const FLinearColor Fill = bAimActive
+            ? TouchControlsPalette::AimActiveFill
+            : (bLeftPressed ? TouchControlsPalette::ActionPressedFill : TouchControlsPalette::PrimaryIdleFill);
+        const FLinearColor Outline = bAimActive
+            ? TouchControlsPalette::AimActiveOutline
+            : (bLeftPressed ? TouchControlsPalette::ActionPressedOutline : TouchControlsPalette::PrimaryIdleOutline);
+        ApplyRoundedStyle(LeftClickBorder, Fill, Outline, 47.0f * AppliedScale, 2.5f);
+    }
+    if (IsValid(LeftClickLabel))
+    {
+        LeftClickLabel->SetText(bAimActive
+            ? NSLOCTEXT("TouchHUD", "LeftClickAim", "AIM\nLMB")
+            : NSLOCTEXT("TouchHUD", "LeftClick", "LMB"));
+    }
+
+    if (IsValid(JumpBorder))
+    {
+        ApplyRoundedStyle(
+            JumpBorder,
+            bJumpPressed ? TouchControlsPalette::ActionPressedFill : TouchControlsPalette::ActionIdleFill,
+            bJumpPressed ? TouchControlsPalette::ActionPressedOutline : TouchControlsPalette::ActionIdleOutline,
+            41.0f * AppliedScale,
+            0.0f);
+    }
+    if (IsValid(JumpLabel))
+    {
+        JumpLabel->SetText(bFlyingNow
+            ? NSLOCTEXT("TouchHUD", "FlyUp", "UP")
+            : NSLOCTEXT("TouchHUD", "Jump", "JUMP"));
+    }
+
+    if (IsValid(InteractBorder))
+    {
+        ApplyRoundedStyle(
+            InteractBorder,
+            bInteractPressed ? TouchControlsPalette::ActionPressedFill : TouchControlsPalette::ActionIdleFill,
+            bInteractPressed ? TouchControlsPalette::ActionPressedOutline : TouchControlsPalette::ActionIdleOutline,
+            39.0f * AppliedScale,
+            bInteractPressed ? 2.5f : 0.0f);
+    }
+
+    if (IsValid(CrouchToggleBorder))
+    {
+        const FLinearColor CrouchFill = bFlyingNow
+            ? (bDownPressed ? TouchControlsPalette::ActionPressedFill : TouchControlsPalette::ActionIdleFill)
+            : (bCrouchToggled ? TouchControlsPalette::ToggleActiveFill : TouchControlsPalette::ActionIdleFill);
+        const FLinearColor CrouchOutline = bFlyingNow
+            ? (bDownPressed ? TouchControlsPalette::ActionPressedOutline : TouchControlsPalette::ActionIdleOutline)
+            : (bCrouchToggled ? TouchControlsPalette::ToggleActiveOutline : TouchControlsPalette::ActionIdleOutline);
+        ApplyRoundedStyle(
+            CrouchToggleBorder,
+            CrouchFill,
+            CrouchOutline,
+            39.0f * AppliedScale,
+            (bFlyingNow ? bDownPressed : bCrouchToggled) ? 2.5f : 0.0f);
+    }
+    if (IsValid(CrouchToggleLabel))
+    {
+        if (bFlyingNow)
+        {
+            CrouchToggleLabel->SetText(NSLOCTEXT("TouchHUD", "FlyDown", "DOWN"));
+        }
+        else
+        {
+            CrouchToggleLabel->SetText(bCrouchToggled
+                ? NSLOCTEXT("TouchHUD", "CrouchOn", "CROUCH\nON")
+                : NSLOCTEXT("TouchHUD", "CrouchOff", "CROUCH"));
+        }
+    }
+
+    bLastAimActiveVisual = bAimActive;
+    bLastFlyingVisual = bFlyingNow;
+}
+
+void UTouchControlsWidget::ResetTransientTouchInputs(const bool bResetCrouchToggle)
+{
+    APlayerCharacterController* PC = ResolvePlayerController();
+    if (StickPointerId != INDEX_NONE || bHasSentNonZeroStick)
+    {
+        StickPointerId = INDEX_NONE;
+        StickAxis = FVector2D::ZeroVector;
+        UpdateStickKnobVisual();
+        if (IsValid(PC))
+        {
+            if (bTouchSprintActive)
+            {
+                PC->Input_SprintCompleted();
+            }
+            PC->Input_Move(FVector2D::ZeroVector);
+        }
+        bTouchSprintActive = false;
+        bHasSentNonZeroStick = false;
+    }
+
+    if (JumpPointerId != INDEX_NONE)
+    {
+        JumpPointerId = INDEX_NONE;
+        if (IsValid(PC))
+        {
+            PC->Input_JumpCompleted();
+        }
+    }
+
+    if (CrouchPointerId != INDEX_NONE)
+    {
+        CrouchPointerId = INDEX_NONE;
+        if (IsValid(PC))
+        {
+            PC->Input_CrouchCompleted();
+        }
+    }
+    InteractPointerId = INDEX_NONE;
+    LeftClickPointerId = INDEX_NONE;
+    LeftClickHoldElapsed = 0.0f;
+    bLeftClickHoldTriggeredAim = false;
+    bLeftClickStartedWhileAiming = false;
+    LookPointerId = INDEX_NONE;
+
+    if (bResetCrouchToggle && bCrouchToggled)
+    {
+        bCrouchToggled = false;
+        if (IsValid(PC))
+        {
+            PC->Input_CrouchCompleted();
+        }
+    }
+
+    RefreshButtonVisuals();
+}
+
+void UTouchControlsWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTime)
+{
+    Super::NativeTick(MyGeometry, InDeltaTime);
+
+    if (GetVisibility() == ESlateVisibility::Collapsed || GetVisibility() == ESlateVisibility::Hidden)
+    {
+        return;
+    }
+
+    if (APlayerCharacterController* PC = ResolvePlayerController(); IsValid(PC))
+    {
+        if (StickPointerId != INDEX_NONE)
+        {
+            PC->Input_Move(StickAxis);
+            bHasSentNonZeroStick = true;
+
+            // Automatically sprint when the virtual analog stick is pushed near maximum deflection in ANY direction (360 deg).
+            const float StickMag = StickAxis.Size();
+            const bool bShouldSprint = bTouchSprintActive
+                ? (StickMag >= 0.78f)
+                : (StickMag >= 0.88f);
+            if (bShouldSprint != bTouchSprintActive)
+            {
+                bTouchSprintActive = bShouldSprint;
+                if (bTouchSprintActive)
+                {
+                    PC->Input_SprintStarted();
+                }
+                else
+                {
+                    PC->Input_SprintCompleted();
+                }
+            }
+        }
+
+        // Hold LMB (>= 0.35s) toggles Aim ON/OFF without needing a separate Aim button.
+        if (LeftClickPointerId != INDEX_NONE && !bLeftClickHoldTriggeredAim && FMath::IsFinite(InDeltaTime) && InDeltaTime > 0.0f)
+        {
+            LeftClickHoldElapsed += InDeltaTime;
+            if (LeftClickHoldElapsed >= LeftClickHoldAimThresholdSeconds)
+            {
+                bLeftClickHoldTriggeredAim = true;
+                PC->Input_SecondaryToggle();
+                RefreshButtonVisuals();
+            }
+        }
+
+        UGameManagerSubSystem* Manager = CachedManager.Get();
+        if (!IsValid(Manager))
+        {
+            Manager = UGameManagerSubSystem::FindGameManager(PC);
+            CachedManager = Manager;
+        }
+        if (IsValid(Manager))
+        {
+            if (const UGameSettings* Settings = Manager->GetGameSettings())
+            {
+                const float DesiredScale = Settings->GetClampedTouchButtonScale();
+                if (!FMath::IsNearlyEqual(DesiredScale, AppliedScale, 0.005f))
+                {
+                    ApplyTouchScale(DesiredScale);
+                }
+            }
+
+            const bool bAimNow = Manager->IsPlacementAimActive();
+            const bool bFlyingNow = IsControlledCharacterFlying(PC);
+            if (bFlyingNow != bLastFlyingVisual)
+            {
+                if (bFlyingNow && bCrouchToggled)
+                {
+                    bCrouchToggled = false;
+                    PC->Input_CrouchCompleted();
+                }
+                else if (!bFlyingNow && CrouchPointerId != INDEX_NONE)
+                {
+                    CrouchPointerId = INDEX_NONE;
+                    PC->Input_CrouchCompleted();
+                }
+            }
+            if (bAimNow != bLastAimActiveVisual || bFlyingNow != bLastFlyingVisual)
+            {
+                RefreshButtonVisuals();
+            }
+        }
+    }
+}
+
+FReply UTouchControlsWidget::NativeOnTouchStarted(const FGeometry& InGeometry, const FPointerEvent& InGestureEvent)
+{
+    const int32 PointerId = static_cast<int32>(InGestureEvent.GetPointerIndex());
+    bool bNeedsCapture = false;
+    if (HandlePointerDown(PointerId, InGestureEvent.GetScreenSpacePosition(), bNeedsCapture))
+    {
+        if (bShouldReleaseCaptureOnDown)
+        {
+            return FReply::Handled().ReleaseMouseCapture();
+        }
+        // Do NOT call CaptureMouse() for touch events: Slate tracks multi-touch per PointerIndex natively,
+        // and CaptureMouse() on touch hijacks subsequent taps (causing Pause and other buttons to stop responding).
+        return FReply::Handled();
+    }
+    return FReply::Unhandled();
+}
+
+FReply UTouchControlsWidget::NativeOnTouchMoved(const FGeometry& InGeometry, const FPointerEvent& InGestureEvent)
+{
+    const int32 PointerId = static_cast<int32>(InGestureEvent.GetPointerIndex());
+    if (HandlePointerMove(PointerId, InGestureEvent.GetScreenSpacePosition()))
+    {
+        return FReply::Handled();
+    }
+    return FReply::Unhandled();
+}
+
+FReply UTouchControlsWidget::NativeOnTouchEnded(const FGeometry& InGeometry, const FPointerEvent& InGestureEvent)
+{
+    const int32 PointerId = static_cast<int32>(InGestureEvent.GetPointerIndex());
+    HandlePointerUp(PointerId);
+    if (!HasActiveCapturedPointer())
+    {
+        return FReply::Handled().ReleaseMouseCapture();
+    }
+    return FReply::Handled();
+}
+
+FReply UTouchControlsWidget::NativeOnMouseButtonDown(const FGeometry& InGeometry, const FPointerEvent& InMouseEvent)
+{
+    if (InMouseEvent.GetEffectingButton() != EKeys::LeftMouseButton)
+    {
+        return FReply::Unhandled();
+    }
+    constexpr int32 MousePointerId = -2;
+    bool bNeedsCapture = false;
+    if (HandlePointerDown(MousePointerId, InMouseEvent.GetScreenSpacePosition(), bNeedsCapture))
+    {
+        if (bShouldReleaseCaptureOnDown)
+        {
+            return FReply::Handled().ReleaseMouseCapture();
+        }
+        return bNeedsCapture ? FReply::Handled().CaptureMouse(TakeWidget()) : FReply::Handled();
+    }
+    return FReply::Unhandled();
+}
+
+FReply UTouchControlsWidget::NativeOnMouseMove(const FGeometry& InGeometry, const FPointerEvent& InMouseEvent)
+{
+    constexpr int32 MousePointerId = -2;
+    if (HandlePointerMove(MousePointerId, InMouseEvent.GetScreenSpacePosition()))
+    {
+        return FReply::Handled();
+    }
+    return FReply::Unhandled();
+}
+
+FReply UTouchControlsWidget::NativeOnMouseButtonUp(const FGeometry& InGeometry, const FPointerEvent& InMouseEvent)
+{
+    if (InMouseEvent.GetEffectingButton() != EKeys::LeftMouseButton)
+    {
+        return FReply::Unhandled();
+    }
+    constexpr int32 MousePointerId = -2;
+    HandlePointerUp(MousePointerId);
+    if (!HasActiveCapturedPointer())
+    {
+        return FReply::Handled().ReleaseMouseCapture();
+    }
+    return FReply::Handled();
+}
+
+void UTouchControlsWidget::NativeOnMouseCaptureLost(const FCaptureLostEvent& CaptureLostEvent)
+{
+    Super::NativeOnMouseCaptureLost(CaptureLostEvent);
+    ResetTransientTouchInputs(false);
+}
